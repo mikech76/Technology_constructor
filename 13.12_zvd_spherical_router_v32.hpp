@@ -1,8 +1,8 @@
 /* =============================================================================
  *  PROJECT:    ZVD-120D GEODESIC SPHERICAL LSH & CONSISTENT RING ROUTER
- *              (13.12_zvd_spherical_router_v32.hpp - V32.5-13.12-C20)
+ *              (13.12_zvd_spherical_router_v32.hpp - V32.6-13.12-C20)
  *  FILENAME:   13.12_zvd_spherical_router_v32.hpp
- *  VERSION:    2026.12-V32.5-13.12-C20
+ *  VERSION:    2026.12-V32.6-13.12-C20
  *
  *  AUTHOR:     Vladimir Zavodiuk
  *              Root-Architect / Varna, Bulgaria
@@ -25,8 +25,13 @@
 #error "[ZVD ERROR] Missing 13.11_zvd_nested_storage_codec_v32.hpp!"
 #endif
 #endif
-
 #include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+    
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -59,7 +64,6 @@ struct ZvdSphericalCoord {
     uint8_t weakest_bit    = 0;   // 0..2 (axis X=0, Y=1, Z=2 with smallest |projection|)
     uint8_t resonance_lock = 0;   // 0..255 (phase lock across icosahedral harmonics)
 };
-
 // =====================================================================
 // SECTION 2A: CONSTEVAL C120 GRAPH & SOA COORDINATE ARRAYS
 // =====================================================================
@@ -140,7 +144,7 @@ consteval NodeTable120 build_sphere120_nodes() noexcept {
     constexpr uint16_t N_HEMI     = ZVD_SPHERE_HEMISPHERE_SECTORS;
 
     for (uint16_t i = 0; i < N_HEMI; ++i) {
-        double z = 1.0 - (static_cast<double>(i) + 0.5) / static_cast<double>(N_HEMI);
+        double z = 1.0 - (2.0 * (static_cast<double>(i) + 0.5)) / static_cast<double>(N_HEMI);
         double r_sq = 1.0 - z * z;
         double r = r_sq > 0.0 ? zvd_ce_sqrt(r_sq) : 0.0;
         double theta = GOLDEN_ANGLE * static_cast<double>(i);
@@ -679,21 +683,16 @@ inline ZvdSphericalCoord zvd_spherical_route_monolith_v3(
     const int64_t sum_y = (resolved == ZvdSphereDomain::CODE) ? sum_minus_y : sum_plus_y;
     const int64_t sum_z = (resolved == ZvdSphereDomain::CODE) ? sum_minus_z : sum_plus_z;
 
-    const int64_t abs_x = sum_x < 0 ? -sum_x : sum_x;
-    const int64_t abs_y = sum_y < 0 ? -sum_y : sum_y;
-    const int64_t abs_z = sum_z < 0 ? -sum_z : sum_z;
-    int64_t max_abs = abs_x;
-    if (abs_y > max_abs) max_abs = abs_y;
-    if (abs_z > max_abs) max_abs = abs_z;
-
-    int64_t qx = 0, qy = 0, qz = 0;
-    if (max_abs > 0) {
-        const int64_t inv_scale = (32767LL << 24) / max_abs;
-        qx = (sum_x * inv_scale) >> 24;
-        qy = (sum_y * inv_scale) >> 24;
-        qz = (sum_z * inv_scale) >> 24;
-    } else {
-        qx = 32767LL;
+    const float fx = static_cast<float>(sum_x);
+    const float fy = static_cast<float>(sum_y);
+    const float fz = static_cast<float>(sum_z);
+    const float norm2 = fx * fx + fy * fy + fz * fz;
+    int64_t qx = 32767LL, qy = 0LL, qz = 0LL;
+    if (norm2 > 0.0f) {
+        const float inv_norm = 32767.0f / std::sqrt(norm2);
+        qx = static_cast<int64_t>(fx * inv_norm);
+        qy = static_cast<int64_t>(fy * inv_norm);
+        qz = static_cast<int64_t>(fz * inv_norm);
     }
 
     uint8_t weakest = 0;
@@ -909,8 +908,7 @@ inline bool zvd_spherical_shard_dir(
         return false;
     }
     return true;
-}
-
+} 
 // =====================================================================
 // SECTION 4: SPHERICAL VAULT PUT & ANTIPODAL QUORUM REPLICATION
 // =====================================================================
@@ -959,7 +957,8 @@ inline bool zvd_spherical_search_by_vector(
     char out_best_path[512],
     double* out_best_score,
     MacroCellDiskHeader* out_best_header = nullptr,
-    ZvdSphereDomain domain = ZvdSphereDomain::AUTO
+    ZvdSphereDomain domain = ZvdSphereDomain::AUTO,
+    uint64_t expected_root_hash64 = 0ULL
 ) noexcept {
     if (!vault_dir || !out_best_path) return false;
 
@@ -998,6 +997,7 @@ inline bool zvd_spherical_search_by_vector(
     uint64_t mask_hi = 0ULL;
 
     bool found = false;
+    bool exact_root_matched = false;
     double best_score = -1.0;
     char cand_path[512]{};
     MacroCellDiskHeader cand_hdr{};
@@ -1026,6 +1026,18 @@ inline bool zvd_spherical_search_by_vector(
             }
             double sc = -1.0;
             if (zvd_storage_search_by_vector(shard_dir, query_monolith, query_gl_inv, cand_path, &sc, &cand_hdr)) {
+                bool hash_ok = (expected_root_hash64 == 0ULL) || (cand_hdr.root_hash64 == expected_root_hash64);
+                if (expected_root_hash64 != 0ULL && sc >= 0.9999) {
+                    if (hash_ok) {
+                        found = true;
+                        exact_root_matched = true;
+                        best_score = sc;
+                        std::snprintf(out_best_path, 512, "%s", cand_path);
+                        if (out_best_header) *out_best_header = cand_hdr;
+                        break;
+                    }
+                    continue;
+                }
                 if (!found || sc > best_score) {
                     found = true;
                     best_score = sc;
@@ -1035,7 +1047,10 @@ inline bool zvd_spherical_search_by_vector(
             }
         }
 
-        if (high_lock && found && p <= 1u && best_score >= 0.92) {
+        if (exact_root_matched) {
+            break;
+        }
+        if (expected_root_hash64 == 0ULL && high_lock && found && p <= 1u && best_score >= 0.92) {
             break;
         }
     }
