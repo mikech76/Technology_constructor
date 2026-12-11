@@ -1,6 +1,6 @@
 /* =============================================================================
  *  PROJECT:    ZVD-120D SOVEREIGN ECOSYSTEM — DDOS AEGIS SHIELD MODULE
- *              (13.11_zvd_ddos_aegis_v30.hpp - V3.4.0-SUPREME-C20)
+ *              (13.12_zvd_ddos_aegis_v33.hpp - V3.4.0-SUPREME-C20)
  *
  *  AUTHOR:     Vladimir Zavodiuk (Root-Architect / Varna, Bulgaria)
  *  COPYRIGHT:  Copyright (c) 2026 Vladimir Zavodiuk. ALL RIGHTS RESERVED.
@@ -12,8 +12,8 @@
  * =============================================================================
  */
 
-#ifndef ZVD_DDOS_AEGIS_V30_HPP
-#define ZVD_DDOS_AEGIS_V30_HPP
+#ifndef ZVD_DDOS_AEGIS_V33_HPP
+#define ZVD_DDOS_AEGIS_V33_HPP
 
 #include <cmath>
 #include <cstdint>
@@ -63,6 +63,7 @@ namespace ZvdAegisDDoS {
     static_assert(AEGIS_SHARD_SIZE > 0 && (AEGIS_SHARD_SIZE & (AEGIS_SHARD_SIZE - 1)) == 0,
                   "AEGIS_SHARD_SIZE must be a non-zero power of two");
 
+    constexpr double AEGIS_DEFAULT_ENTROPY_LIMIT = 3.45;
     constexpr double AEGIS_DUAL_ASYMMETRY_LIMIT = 2.2;
     constexpr double AEGIS_RISK_INDEX_LIMIT = -1.8;
     constexpr int AEGIS_ELEVATED_THREAT_CUTOFF_PCT = 6;
@@ -133,13 +134,13 @@ namespace ZvdAegisDDoS {
     inline int get_cached_cutoff_pct() noexcept {
         static const int cutoff = []() {
             const char* env_cutoff = std::getenv("ZVD_DDOS_CUTOFF_PCT");
-            if (!env_cutoff || env_cutoff[0] == '\0') return 14;
+            if (!env_cutoff || env_cutoff[0] == '\0') return 22;
             errno = 0;
             char* endptr = nullptr;
             long parsed = std::strtol(env_cutoff, &endptr, 10);
             int val = (errno == 0 && endptr != env_cutoff && *endptr == '\0')
                 ? static_cast<int>(parsed)
-                : 14;
+                : 22;
             if (val < 5) val = 5;
             if (val > 25) val = 25;
             return val;
@@ -184,8 +185,6 @@ namespace ZvdAegisDDoS {
     }
 
 } // namespace ZvdAegisDDoS
-
-
 // =========================================================================
 // 1. PRELIMINARY PARSER & DFA INJECTION FILTER (Zero-Alloc)
 // =========================================================================
@@ -263,8 +262,6 @@ inline bool scan_dfa_injection(std::string_view payload) noexcept {
 
     return false;
 }
-
-
 // =========================================================================
 // 2. ECHELON 0: SOVEREIGN VIP CRYPTO-PASS
 // =========================================================================
@@ -312,8 +309,6 @@ inline bool verify_vip_token(std::string_view payload, ZvdPipelineContext& ctx) 
     ctx.routing_directive = "AEGIS_VIP_PASS";
     return true;
 }
-
-
 // =========================================================================
 // 3. ECHELON 1: 3-POINT HEAD+MID+TAIL SIGNATURE & DUAL-PHASE MOIRÉ Q8
 // =========================================================================
@@ -403,7 +398,7 @@ inline bool evaluate_echelon1_press(std::string_view payload, uint64_t& out_sig,
     uint32_t density_pct = (matches * 100u) / active_count;
 
     int base_cutoff = ZvdAegisDDoS::get_cached_cutoff_pct();
-    double entropy_limit = (payload.size() < 256u) ? 6.6 : 7.2;
+            double entropy_limit = (payload.size() < 256u) ? 3.30 : ZvdAegisDDoS::AEGIS_DEFAULT_ENTROPY_LIMIT;
 
     if (ctx.entropy > entropy_limit || ctx.gl_invariant < 0) {
         base_cutoff = std::min(base_cutoff, 8);
@@ -424,8 +419,6 @@ inline bool evaluate_echelon1_press(std::string_view payload, uint64_t& out_sig,
     }
     return true;
 }
-
-
 // =========================================================================
 // 4. ECHELON 1.5: DOUBLE SOVEREIGN CHALLENGE (Zero-Alloc PoW Barrier)
 // =========================================================================
@@ -484,7 +477,6 @@ inline bool verify_pow_token(std::string_view payload, uint64_t geom_sig, uint32
     ctx.routing_directive = "AEGIS_POW_PASS";
     return true;
 }
-
 // =========================================================================
 // 5. ECHELON 2: STRUCTURAL SKELETON CLUSTERING (Polymorphic Botnet Defense)
 // =========================================================================
@@ -528,9 +520,9 @@ inline int evaluate_echelon2_tiers(std::string_view payload, uint64_t geom_sig) 
     }
 
     // Polymorphic botnet waves sharing template structure collapse here within 400 packets
-    if (hits > 400u) {
+    if (hits > 500u) {
         return 0; // DEFERRED_TIER_0 / Challenge required
-    } else if (hits > 180u) {
+    } else if (hits > 300u) {
         return 1;
     } else if (hits > 40u) {
         return 2;
@@ -538,7 +530,6 @@ inline int evaluate_echelon2_tiers(std::string_view payload, uint64_t geom_sig) 
         return 3;
     }
 }
-
 // =========================================================================
 // 6. MAIN PIPELINE ENTRYPOINTS & COMPLIANT DLP VERIFICATION
 // =========================================================================
@@ -594,10 +585,10 @@ inline int zvd_aegis_evaluate_ctx(ZvdPipelineContext& ctx) noexcept {
         }
         ctx.routing_directive = "AEGIS_POW_CHAL";
         return -1;
-    } else if (tier == 1 && ctx.entropy > 6.0) {
+        } else if (tier == 1 && ctx.entropy > 3.42) {
         ctx.routing_directive = "AEGIS_FLOOD_DROP";
         return -1;
-    }
+}
 
     ctx.routing_directive = "AEGIS_OK";
     return 0;
@@ -688,15 +679,13 @@ inline bool zvd_aegis_verify_response(std::string_view prompt, std::string_view 
 
     return true;
 }
-
 // =========================================================================
 // 7. CARTRIDGE BUS REGISTRATION
 // =========================================================================
-
 #ifdef ZVD_REGISTER_CARTRIDGE_CTX
 ZVD_REGISTER_CARTRIDGE_CTX("ZVD-Aegis-DDoS-Shield-120D", ZvdModuleRole::FILTER, zvd_aegis_evaluate_ctx, zvd_aegis_verify_response);
 #elif defined(ZVD_REGISTER_CARTRIDGE)
 ZVD_REGISTER_CARTRIDGE("ZVD-Aegis-DDoS-Shield-120D", zvd_aegis_evaluate_legacy, zvd_aegis_verify_response);
 #endif
 
-#endif // ZVD_DDOS_AEGIS_V30_HPP
+#endif // ZVD_DDOS_AEGIS_V33_HPP

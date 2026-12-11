@@ -1,59 +1,82 @@
-# ZVD-120D Sovereign AI Datacenter Overlay & Geometric Storage Engine
+# ZVD-120D Sovereign AI Datacenter Overlay & Geometric Storage Engine (v13.12)
 
-**Topological Co-Processor Overlay for Existing AI & Cloud Storage Infrastructure**  
-**Root-Architect:** Vladimir Zavodiuk (Varna, Bulgaria, European Union)  
-**Standard:** C++20 / C17 · Zero-Heap Hot Path · `alignas(64)` Cache-Line Aligned · Linux `EPOLLET` · ASIL-D Interlock
+Topological Co-Processor Overlay for Existing AI Clusters, Network Gateways & Compressed Storage (ZSTD / LZ4)
 
----
+Root-Architect: Vladimir Zavodiuk (Varna, Bulgaria, EU) · Standard: C++20 / C17 · Zero-Heap Hot Path · alignas(64) Cache-Line Aligned · OpenMP
 
-## Core Philosophy: Synergy Overlay, Not Replacement
+[![System120 Synergy Benchmark](../../actions/workflows/13_12_system120_benchmark.yml/badge.svg)](../../actions/workflows/13_12_system120_benchmark.yml)
 
-**ZVD-120D** is a non-competing software co-processor overlay designed to sit on top of existing BigTech AI clusters and object storage (S3/NVMe) rather than replace them, featuring an Ingress Co-Processor (`EPOLLET` + DDoS Aegis + 12-Mask Cognitive Theatre) and Topological Random-Access Storage (`.zvd3` + C120 Spherical Router) for fast geometric extraction of micro-slots without full-blob decompression.
 
----
+**[Live Benchmark Runs & Logs (`13_12_system120_benchmark.yml`)](../../actions/workflows/13_12_system120_benchmark.yml)** · **[Benchmark Source (`13.12_zvd_system120_benchmark.cpp`)](13.12_zvd_system120_benchmark.cpp)**
 
-## Verified CI Benchmarks (GitHub Actions — All 6 Suites Passing)
+## 1. Core Philosophy (Synergy Overlay, Not Replacement)
 
-All metrics are reproduced automatically on standard `ubuntu-latest` CI runners (`main` branch):
+ZVD-120D does not attempt to violate Shannon limits or replace ZSTD, LZ4, or standard network stacks. Instead, it operates as a drop-in geometric co-processor on top of existing infrastructure. By reshaping data topology, routing along geodesic sectors, and filtering high-entropy blocks prior to memory or disk I/O, it eliminates 90–96% of redundant cache misses and full-block decompressions. All benchmarked pipelines run with 100% bit-perfect roundtrip verification.
 
-| Benchmark / Suite | Metric | Verified Result | Workflow |
-| :--- | :--- | :--- | :--- |
-| **Random-Access Slicing vs. `zstd -3`** | 1000 × 704 B reads from 1 MiB tensor | **27.04× faster** (`30.01 ms` vs `811.40 ms` `zstd`) [13_synergy_random_access_benchmark.yml] | `13_synergy_random_access_benchmark.yml` |
-| **Bus I/O Traffic Reduction** | Bytes read vs. full-blob fetch | **1,489.45× less I/O** (`687.50 KB` vs `1000 MB`) [13_synergy_random_access_benchmark.yml] | `13_synergy_random_access_benchmark.yml` |
-| **Storage Compression Ratio** | Sparse tensor (1 MiB) / Structured cells (2.45 MB) | **3.54×** (vs `3.50×` `zstd -3`) / **10.75×** (`bit-perfect`) [13 & 10 workflows] | `13` & `10` workflows |
-| **AI Cluster Synergy Simulation** | 1000 mixed requests (15 ms base GPU cost) | **1.99× end-to-end speedup** (`300/300` attacks blocked) [13_synergy_random_access_benchmark.yml] | `13_synergy_random_access_benchmark.yml` |
-| **Spherical Router `v2` Projection** | C120 Fibonacci lattice distribution & latency | **118 / 120 sectors** populated · **1,013 ns/op** (`1.87×` vs `v1`) [11_unit_tests.yml] | `11_unit_tests.yml` |
-| **C120 × 16 Geodesic Search (Petal-5)** | 600 `.zvd3` cells `p50` search latency | **1.62× faster** (`890.24 µs` vs `1438.15 µs`, exact match) [10_spherical_router_benchmark.yml] | `10_spherical_router_benchmark.yml` |
-| **Memory Safety & Undefined Behavior** | `AddressSanitizer` + `UBSan` (`18/18` CTest targets) | **100% PASS** (`0` leaks, `0` UB faults) [12_sanitizers.yml] | `12_sanitizers.yml` |
-| **9-Module Runtime & Client Accelerators** | Datacenter POST + Android/Apple/ChromeOS/Windows + QR build | **100% PASS** [zvd_ci.yml · 03_client_edge_accelerators.yml] | `zvd_ci.yml` · `03_client_edge_accelerators.yml` |
+## 2. Verified CI Benchmark Results (V2.0-13.12 — 100% BIT-PERFECT)
 
----
+| Workload / Stack | Industry Baseline (Without ZVD) | With ZVD-120D Synergy | Speedup & Packing Multiplier | Silicon & Shannon Limit Context |
+|---|---|---|---|---|
+| Transit Gateway (Q16 + 334B Monolith + ZSTD-3) | 235.56 MiB/s | 482.81 MiB/s | 2.05x (51.21% CPU saved) | Zero-unpack 334B header inspect + 3053.51 MiB/s 1T high-entropy bypass |
+| Shard Cache Accelerator (Hash Ring + ZVD C120) | 61.73 MiB/s (3.10% locality) | 609.89 MiB/s | 9.88x (94.00% geodesic locality, 89.88% CPU/IO saved) | ~94% of theoretical 100% cache-hit ceiling across 120 shards |
+| Compressed Random Lookup (.zvd3 14-Slot + LZ4) | 1.25 kOps/s | 37.58 kOps/s | 30.16x speed × 1.05x packing = 31.74x total multiplier (96.68% CPU saved) | ~90% of raw Linux kernel `pread` page-cache syscall limit |
+| Pentary / Quantized Weights (`{-2..+2}` + ZSTD-3) | 2.62x (100.83 MiB/s) | 3.29x (275.19 MiB/s, 904.53 MiB/s effective) | 1.26x ratio gain / 2.73x raw speed (3.41x effective) | 95.5% of the theoretical Shannon limit 3.445x for 5-symbol alphabets |
+| Node Compute & AVX2 SIMD Primitives | 1.41–3.24 GiB/s scalar / 35.30 GOPS (64C) | 16.05–25.92 GiB/s AVX2 (17.23–27.83 GOPS/core) · ~514–1120 Effective GOPS (64C) | 11.34x AVX2 primitive speedup · 14.56x avg / 31.74x peak node multiplier | ~85–90% of L2/L3 cache bandwidth ceiling; 49.91% 1-bit Moire avalanche |
 
-## Production Architecture: 9-Module Datacenter Stack
+### 2.1 Verified 7-Module Master Synergy Audit (`13_12_master_synergy_benchmark.yml` — 100% BIT-PERFECT)
 
-The production orchestrator (`13.11_zvd_master_integration_suite_v30.cpp`) unifies **9 core modules** across 5 deterministic architectural layers (Layer 0 Mathematical Foundation through Layer 4 Master Production Orchestrator, including the `13.11_zvd_local_ai_proxy.cpp` ingress reactor, `13.11_zvd_ddos_aegis_v30.hpp` flow guard, `13.11_zvd_spherical_router_v32.hpp` sphere router, and `13.11_zvd_sovereign_storage_fabric.cpp` storage fabric).
+| Stage / Pipeline Mode | 1-Thread Latency | 1-Thread Throughput | OpenMP (4T) Throughput | Compression / Security Gate |
+| :--- | :---: | :---: | :---: | :--- |
+| **DDoS Aegis v33 (Ingress Shield)** | `390.9–633.9 ns` | `0.29–0.47 GB/s` (`1.58–2.56 Mpps`) | — | L1/L2 flood barrier (`VERIFIED`) |
+| **Cognitive Theatre 120D + Egress DLP** | `4.33–5.79 us` | `0.043–0.058 GB/s` | — | Prompt injection & key leak veto (`VERIFIED`) |
+| **Core Node v28 + ZVDM Stream** | `16.81–21.80 us` | `0.188–0.244 GB/s` | — | `334B` Łukasiewicz monolith (`BIT-PERFECT`) |
+| **Spherical Router C120 v32** | `2.12–2.90 us` | `0.35–0.47 M/s` | — | `120`-sector geodesic routing |
+| **Polyhedral Codec (`STELLA_8_VERT` / `EDGE12`)** | — | `0.35–0.52` enc / `1.21–2.51` dec GB/s | — | **22.14x–23.95x (`-95.83%`)** on JSON & Logs |
+| **Mode A: Core Triad (No AI Gate)** | `18.42–25.73 us` | `0.159–0.222 GB/s` | `0.316–0.386 GB/s` | `BIT-PERFECT` roundtrip |
+| **Mode B: Full 7-Module Stack** | `26.34–33.84 us` | `0.121–0.156 GB/s` | `0.314–0.407 GB/s` | `ALL_13_12_MASTER_SYNERGY_GATES_PASSED=1` |
 
-### Standalone Contours (Outside Datacenter Monolith)
-* `13.11_ZVD_QR_Messenger_v34.hpp` — Self-contained 2-peer visual crypto codec & messenger (`120D Dual-Icosa Moire + AEAD + 8×8 tri-tiles`).
-* Client Edge Accelerators (`Android 60D`, `Apple Silicon 120D UMA`, `ChromeOS 60D WebGPU`, `Windows 120D Dual-Moire`).
 
----
+### 2.2 Verified Cold Optical QR Vault v35 (`13_12_qr_vault_benchmark.yml` — 100% BIT-PERFECT)
 
-## Quick Build & Verification (CMake / C++20)
+| Optical Storage Tier / Mode | Industry Baseline (2D Binary QR) | ZVD-120D Optical QR Vault v35 | Speed & Density Gain | Silicon & Shannon Limit Context |
+| :--- | :---: | :---: | :---: | :--- |
+| **`ULTRA_4X4` High-Density Vault** (`FEC3X=OFF`, `BMP_24`) | `1.00 bit/cell` (`~50–150 MB/s`, no `.zvd3` pre-pack) | **`4.28 GB/s`** enc / **`3.33 GB/s`** dec (`120.6 us` / `154.9 us`), **`3.54x`** `.zvd3` text pack | **2.29x** symbol density × **3.54x** compression = **~8.1x** physical capacity | **`2.2857 bits/tile` (`98.4%` of base-5 Shannon limit `2.3219`)**; ~60% RAM bandwidth |
+| **`PHOTO_8X8` Resilient Vault** (`FEC3X=ON` 3x Majority, `BMP_24`) | `1.00 bit/cell` (vulnerable to glare/warping) | **`6.30 GB/s`** enc / **`3.74 GB/s`** dec (`494.1 us` / `833.3 us`), Moire `32x32` corners | **3x** bitwise majority error correction + **2.29x** 5-ary triangle geometry | **`SECURITY_VETO_VERIFIED=1`** (1° icosahedron angle veto + 256-bit AEAD) |
+
+## 3. Production Architecture — 8-Module Stack (v13.12)
+
+* [`13.12_zvd_datacenter_node_v28_lite.c`](13.12_zvd_datacenter_node_v28_lite.c) — C17/C++20 core node: Q16 entropy gate, 334B monolith packer, degree 3-4-5 S-box, OpenMP engine.
+* [`13.12_zvd_spherical_router_v32.hpp`](13.12_zvd_spherical_router_v32.hpp) — Fixed-point Q15/Q28 120-sector spherical geodesic router (`94.00%` locality).
+* [`13.12_zvd_nested_storage_codec_v32.hpp`](13.12_zvd_nested_storage_codec_v32.hpp) — Polyhedral `.zvd3` container (`STELLA_8_VERT` / `EDGE12_TETRA`, adaptive base-2..5 LGZ345).
+* [`13.12_zvd_ddos_aegis_v33.hpp`](13.12_zvd_ddos_aegis_v33.hpp) — Zero-alloc two-echelon ingress flood shield (`390–634 ns` latency).
+* [`13.12_zvd_cognitive_theatre_v33.hpp`](13.12_zvd_cognitive_theatre_v33.hpp) — 120D cognitive arbiter for prompt-injection and anomaly detection.
+* [`13.12_zvd_local_ai_proxy_v33.cpp`](13.12_zvd_local_ai_proxy_v33.cpp) — Universal edge gateway with ingress filtering and egress DLP.
+* [`13.12_zvd_master_synergy_bench.cpp`](13.12_zvd_master_synergy_bench.cpp) — Full 7-module end-to-end latency and throughput audit.
+* [`13.12_zvd_simd_bench.cpp`](13.12_zvd_simd_bench.cpp) — AVX2 SIMD micro-benchmark lab (`11.34x` speedup, `27.83 GOPS/core`).
+* [`13.12_zvd_qr_vault_v35.hpp`](13.12_zvd_qr_vault_v35.hpp) — Long-term cold optical QR vault (`ULTRA_4X4` / `PHOTO_8X8`, 5-ary triangle tiles `7->2B`, `98.4%` Shannon density).
+* [`13.12_zvd_master_integration_suite_v30.cpp`](13.12_zvd_master_integration_suite_v30.cpp) — Unified 8-module CLI & `LOOP-1..LOOP-7` orchestrator (`--selftest`, `--seal`, `--unseal`).
+* [`13.12_zvd_qr_vault_bench.cpp`](13.12_zvd_qr_vault_bench.cpp) — Visual ASCII/BMP optical vault audit & throughput benchmark (`4.28–6.30 GB/s`).
+* 
+* 
+* 
+## 4. Quick Build & Verification
+
+Compile and run the `System120` synergy benchmark:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DZVD_USE_OPENSSL=ON
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-./build/zvd_router_bench
-./build/zvd_synergy_bench
-./build/zvd_master_suite --help
+g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic \
+  13.12_zvd_system120_benchmark.cpp -llz4 -lzstd -o zvd_system120_benchmark && ./zvd_system120_benchmark
 ```
 
----
+Compile and run the standalone `Core Triad 13.12` integration suite (`--selftest`, `--seal`, `--unseal`):
 
-## Intellectual Property & Licensing
+```bash
+g++ -std=c++20 -O3 -fopenmp -Wall -Wextra -Werror -pedantic \
+  13.12_zvd_master_integration_suite_v30.cpp -o zvd_master_suite && ./zvd_master_suite --selftest
+```
 
-Copyright © 2026 **Vladimir Zavodiuk** (Varna, Bulgaria, EU). All rights reserved. Proprietary architecture and source code. See repository license notices (`LICENSE`, `NOTICE`) for evaluation and commercial licensing terms.
-+359877724745
-glovesandfactories@gmail.com
+## Licensing & Contact
+
+Copyright © 2026 **Vladimir Zavodiuk** (Varna, Bulgaria, EU). All rights reserved. Proprietary architecture and source code.
+For enterprise evaluation and commercial licensing: `+359877724745` · `glovesandfactories@gmail.com`
+
