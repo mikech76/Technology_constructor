@@ -28,7 +28,7 @@
 #ifndef ZVD_HAS_QR_VAULT_V35
 #define ZVD_HAS_QR_VAULT_V35 1
 #endif
-
+#include <bit>
 #ifndef ZVD_NO_MAIN
 #define ZVD_NO_MAIN 1
 #define ZVD_QR_VAULT_TEMP_NO_MAIN 1
@@ -224,7 +224,11 @@ struct ZvdQrVaultKey {
     uint64_t quant_schedule_seed{0ULL};
 
     constexpr uint16_t normalized_angle() const noexcept {
-        return static_cast<uint16_t>(icosa_angle_deg % 360u);
+        const uint32_t d = static_cast<uint32_t>(icosa_angle_deg);
+        const uint32_t q = (d * 11651u) >> 22u;
+        uint32_t rem = d - (q * 360u);
+        if (rem >= 360u) rem -= 360u;
+        return static_cast<uint16_t>(rem);
     }
 
     constexpr bool is_valid() const noexcept {
@@ -272,51 +276,25 @@ inline int8_t zvd_qr_alternating_quantize_345(
     uint64_t schedule_seed,
     uint8_t phase_byte
 ) noexcept {
-    static constexpr int8_t kSym3[5][3] = {
-        {-2, 0, 2}, {-1, 0, 1}, {-2, 1, 2}, {-2, -1, 2}, {-1, 1, 2}
-    };
-    static constexpr int8_t kSym4[5][4] = {
-        {-2, -1, 1, 2}, {-2, 0, 1, 2}, {-2, -1, 0, 2}, {-2, -1, 0, 1}, {-1, 0, 1, 2}
-    };
-    static constexpr int8_t kSym5[5][5] = {
-        {-2, -1, 0, 1, 2}, {2, -1, 0, 1, -2}, {-1, 2, 0, -2, 1}, {1, -2, 0, 2, -1}, {0, -2, -1, 1, 2}
-    };
-    static constexpr int32_t kCut3[4][2] = {
-        {-10923, 0}, {-21846, -10923}, {0, 10922}, {-21846, 10922}
-    };
-    static constexpr int32_t kCut4[4][3] = {
-        {-24576, -8192, 16383}, {-16384, 0, 16383}, {-24576, 0, 8191}, {-16384, 8191, 24575}
-    };
-    static constexpr int32_t kCut5[4][4] = {
-        {-24576, -12288, 8191, 20479}, {-20480, -4096, 12287, 24575},
-        {-24576, -16384, 4095, 16383}, {-20480, -8192, 4095, 20479}
-    };
+    const uint64_t a = (static_cast<uint64_t>(node_idx) * 2654435761ULL) ^ schedule_seed;
+    const uint64_t b = (static_cast<uint64_t>(deg) << 16u) | static_cast<uint64_t>(phase_byte);
+    const uint64_t lgz = (3ULL * a) + (4ULL * b) + (5ULL * (a ^ b)) + 150ULL;
 
-    const uint64_t mix = static_cast<uint64_t>(node_idx) * 1315423911ULL +
-                          static_cast<uint64_t>(deg) * 2654435761ULL +
-                          schedule_seed + static_cast<uint64_t>(phase_byte);
-    const uint32_t arity = static_cast<uint32_t>(mix % 3ULL);
-    const uint32_t prof = static_cast<uint32_t>((mix >> 8u) & 3u);
-    const uint32_t perm = static_cast<uint32_t>((mix >> 16u) % 5ULL);
+    /* Arity in {0, 1, 2} corresponding to {3-valued Lukasiewicz, 4-valued Godel, 5-valued Zavodiuk} via Barrett / 3 */
+    const uint32_t u16 = static_cast<uint32_t>((lgz >> 16u) & 0xFFFFu);
+    const uint32_t q3 = (u16 * 21846u) >> 16u;
+    const uint32_t arity = u16 - ((q3 << 1u) + q3);
 
-    if (arity == 0u) {
-        const size_t z = (combined_q15 < kCut3[prof][0])
-            ? 0u
-            : ((combined_q15 < kCut3[prof][1]) ? 1u : 2u);
-        return zvd_lukasiewicz_clamp(kSym3[perm][z]);
+    /* Dynamic threshold jitter in Q15 without lookup tables */
+    const int32_t jitter_q15 = static_cast<int32_t>((lgz >> 32u) & 0x1FFFu) - 4096;
+    const int32_t w = combined_q15 + (jitter_q15 >> (arity + 1u));
+
+    /* Quantize Q15 [-65536..+65536] into pentary [-2..+2] via shifts */
+    int32_t q_val = (w >= 0) ? ((w + 8192) >> 14) : ((w - 8192) >> 14);
+    if ((lgz & 0x8000ULL) != 0ULL) {
+        q_val = -q_val;
     }
-    if (arity == 1u) {
-        const int32_t* c = kCut4[prof];
-        const size_t z = (combined_q15 < c[0])
-            ? 0u
-            : ((combined_q15 < c[1]) ? 1u : ((combined_q15 < c[2]) ? 2u : 3u));
-        return zvd_lukasiewicz_clamp(kSym4[perm][z]);
-    }
-    const int32_t* c = kCut5[prof];
-    const size_t z = (combined_q15 < c[0])
-        ? 0u
-        : ((combined_q15 < c[1]) ? 1u : ((combined_q15 < c[2]) ? 2u : ((combined_q15 < c[3]) ? 3u : 4u)));
-    return zvd_lukasiewicz_clamp(kSym5[perm][z]);
+    return zvd_lukasiewicz_clamp(q_val);
 }
 
 inline bool zvd_qr_build_moire_state(
@@ -361,16 +339,23 @@ inline bool zvd_qr_build_moire_state(
     uint64_t pwd_hash64 = 0ULL;
     std::memcpy(&pwd_hash64, chain_digest.data(), sizeof(pwd_hash64));
 
-    const uint32_t shift_a = static_cast<uint32_t>((static_cast<uint32_t>(deg) * 120u) / 360u) % 120u;
-    const uint32_t shift_b = static_cast<uint32_t>(((360u - static_cast<uint32_t>(deg)) * 120u) / 360u) % 120u;
+    const uint32_t shift_a = (static_cast<uint32_t>(deg) * 21846u) >> 16u;
+    const uint32_t shift_b = ((360u - static_cast<uint32_t>(deg)) * 21846u) >> 16u;
 
     int8_t nodes_60[60]{};
     for (size_t k = 0u; k < 60u; ++k) {
-        const size_t idx_a = (k * 2u + static_cast<size_t>(shift_a)) % 120u;
-        const size_t idx_b = (k * 2u + 1u + static_cast<size_t>(shift_b)) % 120u;
+        const uint32_t raw_a = static_cast<uint32_t>(k << 1u) + shift_a;
+        const uint32_t qa = (raw_a * 2185u) >> 18u;
+        uint32_t idx_a = raw_a - (qa * 120u);
+        while (idx_a >= 120u) idx_a -= 120u;
 
-        const int32_t wave_a = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[idx_a]);
-        const int32_t wave_b = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[idx_b]);
+        const uint32_t raw_b = static_cast<uint32_t>(k << 1u) + 1u + shift_b;
+        const uint32_t qb = (raw_b * 2185u) >> 18u;
+        uint32_t idx_b = raw_b - (qb * 120u);
+        while (idx_b >= 120u) idx_b -= 120u;
+
+        const int32_t wave_a = static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(idx_a)));
+        const int32_t wave_b = static_cast<int32_t>(zvd_icosa_wave_q15(static_cast<int>(idx_b)));
         const uint8_t phase_byte = chain_digest[k & 31u];
         const int32_t key_pert = (static_cast<int32_t>(phase_byte) - 128) * 128;
         const int32_t combined_q15 = (wave_a - wave_b) + key_pert;
@@ -432,6 +417,10 @@ inline void zvd_qr_derive_nonce_96(
 // === END OF SECTION 1.2 ===
 // === BEGIN OF SECTION 2 ===
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace ZvdQrVaultDetail {
 
 inline uint8_t zvd_qr_clamp_pent_digit(uint8_t v) noexcept {
@@ -482,6 +471,58 @@ constexpr bool zvd_qr_tile_pixel_is_dark(uint8_t tile_val, uint32_t x, uint32_t 
     }
 }
 
+constexpr uint64_t zvd_qr_tile_row_mask8(uint8_t tile_val, uint32_t y) noexcept {
+    switch (tile_val) {
+        case 0u: return 0xFFULL;
+        case 1u: return (0xFFULL << y) & 0xFFULL;             /* x >= y */
+        case 2u: return (0xFFULL >> y);                      /* x + y <= 7 */
+        case 3u: return (0xFFULL << (7u - y)) & 0xFFULL;     /* x + y >= 7 */
+        case 4u: return (0xFFULL >> (7u - y));               /* x <= y */
+        default: return 0ULL;
+    }
+}
+
+constexpr uint32_t zvd_qr_tile_row_mask4(uint8_t tile_val, uint32_t y) noexcept {
+    switch (tile_val) {
+        case 0u: return 0x0Fu;
+        case 1u: return (0x0Fu << y) & 0x0Fu;                /* x >= y */
+        case 2u: return (0x0Fu >> y);                        /* x + y <= 3 */
+        case 3u: return (0x0Fu << (3u - y)) & 0x0Fu;         /* x + y >= 3 */
+        case 4u: return (0x0Fu >> (3u - y));                 /* x <= y */
+        default: return 0u;
+    }
+}
+
+constexpr uint64_t zvd_qr_expand_mask8_to_bytes64(uint64_t m8) noexcept {
+    uint64_t spread = ((m8 & 0x01ULL) ? 0x00000000000000FFULL : 0ULL) |
+                      ((m8 & 0x02ULL) ? 0x000000000000FF00ULL : 0ULL) |
+                      ((m8 & 0x04ULL) ? 0x0000000000FF0000ULL : 0ULL) |
+                      ((m8 & 0x08ULL) ? 0x00000000FF000000ULL : 0ULL) |
+                      ((m8 & 0x10ULL) ? 0x000000FF00000000ULL : 0ULL) |
+                      ((m8 & 0x20ULL) ? 0x0000FF0000000000ULL : 0ULL) |
+                      ((m8 & 0x40ULL) ? 0x00FF000000000000ULL : 0ULL) |
+                      ((m8 & 0x80ULL) ? 0xFF00000000000000ULL : 0ULL);
+    return ~spread; /* dark = 0x00, light = 0xFF */
+}
+
+inline uint32_t zvd_qr_mod120_u32(uint32_t val) noexcept {
+    const uint32_t q = (val * 2185u) >> 18u;
+    uint32_t rem = val - (q * 120u);
+    while (rem >= 120u) {
+        rem -= 120u;
+    }
+    return rem;
+}
+
+inline uint32_t zvd_qr_mod20_u32(uint32_t val) noexcept {
+    const uint32_t q20 = (val * 3277u) >> 16u;
+    uint32_t rem20 = val - (q20 * 20u);
+    while (rem20 >= 20u) {
+        rem20 -= 20u;
+    }
+    return rem20;
+}
+
 inline bool zvd_qr_render_tile(
     uint8_t tile_val,
     ZvdQrTileMode mode,
@@ -500,11 +541,50 @@ inline bool zvd_qr_render_tile(
         return false;
     }
 
-    for (uint32_t y = 0u; y < n; ++y) {
-        uint8_t* row = canvas + ((origin_y + static_cast<size_t>(y)) * stride_px) + origin_x;
-        for (uint32_t x = 0u; x < n; ++x) {
-            row[x] = zvd_qr_tile_pixel_is_dark(tile_val, x, y, n) ? 0u : 255u;
+    if (mode == ZvdQrTileMode::PHOTO_8X8) {
+        const uint64_t r0 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 0u));
+        const uint64_t r1 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 1u));
+        const uint64_t r2 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 2u));
+        const uint64_t r3 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 3u));
+        const uint64_t r4 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 4u));
+        const uint64_t r5 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 5u));
+        const uint64_t r6 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 6u));
+        const uint64_t r7 = zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask8(tile_val, 7u));
+
+#if defined(__AVX2__)
+        if (stride_px == 8u) {
+            uint8_t* dst = canvas + (origin_y * stride_px) + origin_x;
+            const __m256i v_lo = _mm256_set_epi64x(
+                static_cast<long long>(r3),
+                static_cast<long long>(r2),
+                static_cast<long long>(r1),
+                static_cast<long long>(r0)
+            );
+            const __m256i v_hi = _mm256_set_epi64x(
+                static_cast<long long>(r7),
+                static_cast<long long>(r6),
+                static_cast<long long>(r5),
+                static_cast<long long>(r4)
+            );
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), v_lo);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 32u), v_hi);
+            return true;
         }
+#endif
+        const uint64_t rows[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+        for (size_t y = 0u; y < 8u; ++y) {
+            uint8_t* row = canvas + ((origin_y + y) * stride_px) + origin_x;
+            std::memcpy(row, &rows[y], 8u);
+        }
+        return true;
+    }
+
+    for (size_t y = 0u; y < 4u; ++y) {
+        uint8_t* row = canvas + ((origin_y + y) * stride_px) + origin_x;
+        const uint32_t w32 = static_cast<uint32_t>(
+            zvd_qr_expand_mask8_to_bytes64(zvd_qr_tile_row_mask4(tile_val, static_cast<uint32_t>(y))) & 0xFFFFFFFFULL
+        );
+        std::memcpy(row, &w32, 4u);
     }
     return true;
 }
@@ -526,30 +606,85 @@ inline uint8_t zvd_qr_classify_tile(
         return 0xFFu;
     }
 
-    uint32_t total_dark = 0u;
-    uint32_t dark_m1 = 0u; // x >= y
-    uint32_t dark_m2 = 0u; // x + y <= n - 1
-    uint32_t dark_m3 = 0u; // x + y >= n - 1
-    uint32_t dark_m4 = 0u; // x <= y
+    if (mode == ZvdQrTileMode::PHOTO_8X8) {
+        uint64_t dark64 = 0ULL;
 
-    for (uint32_t y = 0u; y < n; ++y) {
-        const uint8_t* row = gray_canvas + ((origin_y + static_cast<size_t>(y)) * stride_px) + origin_x;
-        for (uint32_t x = 0u; x < n; ++x) {
-            if (row[x] < 128u) {
-                ++total_dark;
-                if (x >= y) ++dark_m1;
-                if ((x + y) <= (n - 1u)) ++dark_m2;
-                if ((x + y) >= (n - 1u)) ++dark_m3;
-                if (x <= y) ++dark_m4;
+#if defined(__AVX2__)
+        if (stride_px == 8u) {
+            const uint8_t* src = gray_canvas + (origin_y * stride_px) + origin_x;
+            const __m256i v_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+            const __m256i v_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 32u));
+            const uint32_t m_lo = ~static_cast<uint32_t>(_mm256_movemask_epi8(v_lo));
+            const uint32_t m_hi = ~static_cast<uint32_t>(_mm256_movemask_epi8(v_hi));
+            dark64 = static_cast<uint64_t>(m_lo) | (static_cast<uint64_t>(m_hi) << 32u);
+        } else
+#endif
+        {
+            for (size_t y = 0u; y < 8u; ++y) {
+                const uint8_t* row = gray_canvas + ((origin_y + y) * stride_px) + origin_x;
+                uint64_t w = 0ULL;
+                std::memcpy(&w, row, 8u);
+                const uint64_t row_dark = (((~w) & 0x8080808080808080ULL) * 0x0002040810204081ULL) >> 56u;
+                dark64 |= (row_dark & 0xFFULL) << (y << 3u);
             }
         }
+
+        const uint32_t total_dark = static_cast<uint32_t>(std::popcount(dark64));
+        if (total_dark >= 47u) {
+            return 0u;
+        }
+
+        static constexpr uint64_t kMaskM1 = 0x80C0E0F0F8FCFEFFULL; /* x >= y */
+        static constexpr uint64_t kMaskM2 = 0x0103070F1F3F7FFFULL; /* x + y <= 7 */
+        static constexpr uint64_t kMaskM3 = 0xFFFEFCF8F0E0C080ULL; /* x + y >= 7 */
+        static constexpr uint64_t kMaskM4 = 0xFF7F3F1F0F070301ULL; /* x <= y */
+
+        const uint32_t dark_m1 = static_cast<uint32_t>(std::popcount(dark64 & kMaskM1));
+        const uint32_t dark_m2 = static_cast<uint32_t>(std::popcount(dark64 & kMaskM2));
+        const uint32_t dark_m3 = static_cast<uint32_t>(std::popcount(dark64 & kMaskM3));
+        const uint32_t dark_m4 = static_cast<uint32_t>(std::popcount(dark64 & kMaskM4));
+
+        const int32_t scores[4] = {
+            static_cast<int32_t>(dark_m1) - static_cast<int32_t>(total_dark - dark_m1),
+            static_cast<int32_t>(dark_m2) - static_cast<int32_t>(total_dark - dark_m2),
+            static_cast<int32_t>(dark_m3) - static_cast<int32_t>(total_dark - dark_m3),
+            static_cast<int32_t>(dark_m4) - static_cast<int32_t>(total_dark - dark_m4)
+        };
+
+        uint8_t best_id = 1u;
+        int32_t best_score = scores[0];
+        for (uint8_t i = 1u; i < 4u; ++i) {
+            if (scores[i] > best_score) {
+                best_score = scores[i];
+                best_id = static_cast<uint8_t>(i + 1u);
+            }
+        }
+        return best_id;
     }
 
-    const uint32_t area = n * n;
-    const uint32_t full_dark_thresh = (area * 72u + 99u) / 100u;
-    if (total_dark >= full_dark_thresh) {
+    uint32_t dark16 = 0u;
+    for (size_t y = 0u; y < 4u; ++y) {
+        const uint8_t* row = gray_canvas + ((origin_y + y) * stride_px) + origin_x;
+        uint32_t w32 = 0u;
+        std::memcpy(&w32, row, 4u);
+        const uint32_t m4 = static_cast<uint32_t>((((~w32) & 0x80808080U) * 0x00204081U) >> 28u) & 0x0Fu;
+        dark16 |= (m4 << (static_cast<uint32_t>(y) << 2u));
+    }
+
+    const uint32_t total_dark = static_cast<uint32_t>(std::popcount(dark16));
+    if (total_dark >= 12u) {
         return 0u;
     }
+
+    static constexpr uint32_t kMask4M1 = 0x8CEFu; /* x >= y */
+    static constexpr uint32_t kMask4M2 = 0x137Fu; /* x + y <= 3 */
+    static constexpr uint32_t kMask4M3 = 0xFEC8u; /* x + y >= 3 */
+    static constexpr uint32_t kMask4M4 = 0xF731u; /* x <= y */
+
+    const uint32_t dark_m1 = static_cast<uint32_t>(std::popcount(dark16 & kMask4M1));
+    const uint32_t dark_m2 = static_cast<uint32_t>(std::popcount(dark16 & kMask4M2));
+    const uint32_t dark_m3 = static_cast<uint32_t>(std::popcount(dark16 & kMask4M3));
+    const uint32_t dark_m4 = static_cast<uint32_t>(std::popcount(dark16 & kMask4M4));
 
     const int32_t scores[4] = {
         static_cast<int32_t>(dark_m1) - static_cast<int32_t>(total_dark - dark_m1),
@@ -588,8 +723,14 @@ inline bool zvd_qr_render_corner_marker_32(
     }
 
     zvd_ensure_luts();
+    int16_t wave120[120]{};
+    for (int h = 0; h < 120; ++h) {
+        wave120[h] = zvd_icosa_wave_q15(h);
+    }
+
     const uint32_t cid = static_cast<uint32_t>(corner_id);
-    const uint32_t nb = static_cast<uint32_t>(state.neighbors_3[cid % 3u]);
+    const uint8_t nb_idx = (cid == 3u) ? 0u : static_cast<uint8_t>(cid);
+    const uint32_t nb = static_cast<uint32_t>(state.neighbors_3[nb_idx]);
     const uint32_t sec = static_cast<uint32_t>(state.coord.sector_id);
     const uint32_t ang = static_cast<uint32_t>(state.angle_deg);
 
@@ -607,12 +748,13 @@ inline bool zvd_qr_render_corner_marker_32(
                 continue;
             }
 
-            const size_t ia = static_cast<size_t>((dx * 3u + ang + cid * 17u) % 120u);
-            const size_t ib = static_cast<size_t>((dy * 5u + sec + nb) % 120u);
-            const uint8_t pent_b = state.packed_pentary_20[((dx + dy + cid) % 20u)];
+            const uint32_t ia = zvd_qr_mod120_u32((dx * 3u) + ang + (cid * 17u));
+            const uint32_t ib = zvd_qr_mod120_u32((dy * 5u) + sec + nb);
+            const uint32_t p_idx = zvd_qr_mod20_u32(dx + dy + cid);
+            const uint8_t pent_b = state.packed_pentary_20[p_idx];
             const int32_t p_term = (static_cast<int32_t>(pent_b) - 62) * 128;
-            const int32_t sum_q15 = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[ia]) +
-                                    static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[ib]) + p_term;
+            const int32_t sum_q15 = static_cast<int32_t>(wave120[ia]) +
+                                    static_cast<int32_t>(wave120[ib]) + p_term;
             row[dx] = (sum_q15 < 0) ? 0u : 255u;
         }
     }
@@ -632,6 +774,11 @@ inline bool zvd_qr_render_bottom_strip_32(
     if (origin_y > canvas_h || (canvas_h - origin_y) < static_cast<size_t>(kStripH)) return false;
 
     zvd_ensure_luts();
+    int16_t wave120[120]{};
+    for (int h = 0; h < 120; ++h) {
+        wave120[h] = zvd_icosa_wave_q15(h);
+    }
+
     const uint32_t sec = static_cast<uint32_t>(state.coord.sector_id);
     const uint32_t shl = static_cast<uint32_t>(state.coord.shell_id);
     const uint32_t ang = static_cast<uint32_t>(state.angle_deg);
@@ -640,12 +787,14 @@ inline bool zvd_qr_render_bottom_strip_32(
         uint8_t* row = canvas + ((origin_y + static_cast<size_t>(dy)) * stride_px);
         for (size_t x = 0u; x < canvas_w; ++x) {
             const uint32_t ux = static_cast<uint32_t>(x & 0xFFFFFFFFu);
-            const size_t ia = static_cast<size_t>((ux * 3u + ang + shl * 7u) % 120u);
-            const size_t ib = static_cast<size_t>((dy * 5u + sec + (ux % 120u)) % 120u);
-            const uint8_t pent_b = state.packed_pentary_20[(x + static_cast<size_t>(dy)) % 20u];
+            const uint32_t mod_x120 = zvd_qr_mod120_u32(ux);
+            const uint32_t ia = zvd_qr_mod120_u32((ux * 3u) + ang + (shl * 7u));
+            const uint32_t ib = zvd_qr_mod120_u32((dy * 5u) + sec + mod_x120);
+            const uint32_t p_idx = zvd_qr_mod20_u32(ux + dy);
+            const uint8_t pent_b = state.packed_pentary_20[p_idx];
             const int32_t p_term = (static_cast<int32_t>(pent_b) - 62) * 128;
-            const int32_t sum_q15 = static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[ia]) +
-                                    static_cast<int32_t>(ZVD_ICOSA_WAVE_Q15[ib]) + p_term;
+            const int32_t sum_q15 = static_cast<int32_t>(wave120[ia]) +
+                                    static_cast<int32_t>(wave120[ib]) + p_term;
             row[x] = (sum_q15 < 0) ? 0u : 255u;
         }
     }
@@ -827,6 +976,7 @@ inline bool zvd_qr_deserialize_active_workspace(
 } // namespace ZvdQrVaultDetail
 
 // === END OF SECTION 3.1 ===
+
 // === BEGIN OF SECTION 3.2 ===
 
 namespace ZvdQrVaultDetail {
@@ -932,11 +1082,11 @@ inline bool zvd_qr_fec3x_encode(
     out_len = 0u;
     if (len == 0u) return true;
     if (!src || !dst) return false;
-    if (len > (dst_cap / 3u)) return false;
+    if (len > (SIZE_MAX >> 2u) || (len * 3u) > dst_cap) return false;
 
     std::memcpy(dst, src, len);
     std::memcpy(dst + len, src, len);
-    std::memcpy(dst + (len * 2u), src, len);
+    std::memcpy(dst + (len << 1u), src, len);
     out_len = len * 3u;
     return true;
 }
@@ -950,15 +1100,27 @@ inline bool zvd_qr_fec3x_decode_majority(
 ) noexcept {
     out_len = 0u;
     if (fec_len == 0u) return true;
-    if (!src || !dst || (fec_len % 3u) != 0u) return false;
+    if (!src || !dst) return false;
 
-    const size_t n = fec_len / 3u;
-    if (n > dst_cap) return false;
+    size_t n = static_cast<size_t>((static_cast<uint64_t>(fec_len) * 43691ULL) >> 17u);
+    if ((n + 1u) * 3u <= fec_len) ++n;
+    if ((n * 3u) != fec_len || n > dst_cap) return false;
 
     const uint8_t* c0 = src;
     const uint8_t* c1 = src + n;
-    const uint8_t* c2 = src + (n * 2u);
-    for (size_t i = 0u; i < n; ++i) {
+    const uint8_t* c2 = src + (n << 1u);
+
+    size_t i = 0u;
+    const size_t n_aligned = n & ~static_cast<size_t>(7u);
+    for (; i < n_aligned; i += 8u) {
+        uint64_t a = 0ULL, b = 0ULL, c = 0ULL;
+        std::memcpy(&a, c0 + i, 8u);
+        std::memcpy(&b, c1 + i, 8u);
+        std::memcpy(&c, c2 + i, 8u);
+        const uint64_t maj = (a & b) | (b & c) | (a & c);
+        std::memcpy(dst + i, &maj, 8u);
+    }
+    for (; i < n; ++i) {
         const uint8_t a = c0[i];
         const uint8_t b = c1[i];
         const uint8_t c = c2[i];
@@ -1047,11 +1209,33 @@ inline bool zvd_qr_encode_image_buffer(
         const size_t src_y = (height - 1u) - y;
         const uint8_t* srow = gray + (src_y * width);
         uint8_t* drow = out_buf + 54u + (y * row_stride);
-        for (size_t x = 0u; x < width; ++x) {
+        size_t x = 0u;
+        const size_t w8 = width & ~static_cast<size_t>(7u);
+        for (; x < w8; x += 8u) {
+            const uint64_t p0 = srow[x + 0u];
+            const uint64_t p1 = srow[x + 1u];
+            const uint64_t p2 = srow[x + 2u];
+            const uint64_t p3 = srow[x + 3u];
+            const uint64_t p4 = srow[x + 4u];
+            const uint64_t p5 = srow[x + 5u];
+            const uint64_t p6 = srow[x + 6u];
+            const uint64_t p7 = srow[x + 7u];
+
+            const uint64_t w0 = (p0 * 0x010101ULL) | ((p1 * 0x010101ULL) << 24u) | ((p2 & 0xFFULL) << 48u) | ((p2 & 0xFFULL) << 56u);
+            const uint64_t w1 = (p2 & 0xFFULL) | ((p3 * 0x010101ULL) << 8u) | ((p4 * 0x010101ULL) << 32u) | ((p5 & 0xFFULL) << 56u);
+            const uint64_t w2 = (p5 & 0xFFULL) | ((p5 & 0xFFULL) << 8u) | ((p6 * 0x010101ULL) << 16u) | ((p7 * 0x010101ULL) << 40u);
+
+            std::memcpy(drow + 0u, &w0, 8u);
+            std::memcpy(drow + 8u, &w1, 8u);
+            std::memcpy(drow + 16u, &w2, 8u);
+            drow += 24u;
+        }
+        for (; x < width; ++x) {
             const uint8_t v = srow[x];
-            drow[x * 3u + 0u] = v;
-            drow[x * 3u + 1u] = v;
-            drow[x * 3u + 2u] = v;
+            drow[0] = v;
+            drow[1] = v;
+            drow[2] = v;
+            drow += 3u;
         }
     }
     out_len = total;
@@ -1144,11 +1328,25 @@ inline bool zvd_qr_parse_image_to_gray(
             const size_t src_y = (h - 1u) - y;
             const uint8_t* srow = img + static_cast<size_t>(off_bits) + (y * row_stride);
             uint8_t* drow = out_gray + (src_y * w);
-            for (size_t x = 0u; x < w; ++x) {
-                const uint32_t b = srow[x * 3u + 0u];
-                const uint32_t g = srow[x * 3u + 1u];
-                const uint32_t r = srow[x * 3u + 2u];
+            size_t x = 0u;
+            const size_t w4 = w & ~static_cast<size_t>(3u);
+            for (; x < w4; x += 4u) {
+                const uint32_t b0 = srow[0u], g0 = srow[1u], r0 = srow[2u];
+                const uint32_t b1 = srow[3u], g1 = srow[4u], r1 = srow[5u];
+                const uint32_t b2 = srow[6u], g2 = srow[7u], r2 = srow[8u];
+                const uint32_t b3 = srow[9u], g3 = srow[10u], r3 = srow[11u];
+                drow[x + 0u] = static_cast<uint8_t>(((77u * r0) + (150u * g0) + (29u * b0)) >> 8u);
+                drow[x + 1u] = static_cast<uint8_t>(((77u * r1) + (150u * g1) + (29u * b1)) >> 8u);
+                drow[x + 2u] = static_cast<uint8_t>(((77u * r2) + (150u * g2) + (29u * b2)) >> 8u);
+                drow[x + 3u] = static_cast<uint8_t>(((77u * r3) + (150u * g3) + (29u * b3)) >> 8u);
+                srow += 12u;
+            }
+            for (; x < w; ++x) {
+                const uint32_t b = srow[0u];
+                const uint32_t g = srow[1u];
+                const uint32_t r = srow[2u];
                 drow[x] = static_cast<uint8_t>(((77u * r) + (150u * g) + (29u * b)) >> 8u);
+                srow += 3u;
             }
         }
         out_w = w;
@@ -1248,7 +1446,7 @@ inline bool zvd_qr_vault_encode(
 
     if (wire_len > (SIZE_MAX - kHdrSz)) return false;
     const size_t stream_bytes = kHdrSz + wire_len;
-    const size_t num_words = (stream_bytes + 1u) / 2u;
+    const size_t num_words = (stream_bytes + 1u) >> 1u;
     if (num_words > (SIZE_MAX / 7u)) return false;
     const size_t total_tiles = num_words * 7u;
 
@@ -1335,18 +1533,25 @@ inline bool zvd_qr_vault_encode(
 
     const size_t ox = m + c;
     const size_t oy = m + c;
-    const int total_i = static_cast<int>(total_tiles);
+    const size_t tile_px = static_cast<size_t>(n);
+    const size_t cols_sz = static_cast<size_t>(cols);
+    const int rows_i = static_cast<int>(rows);
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) if(total_i > 128)
+#pragma omp parallel for schedule(static) if(rows_i > 2)
 #endif
-    for (int idx = 0; idx < total_i; ++idx) {
-        const size_t u = static_cast<size_t>(idx);
-        const size_t gx = u % static_cast<size_t>(cols);
-        const size_t gy = u / static_cast<size_t>(cols);
-        ZvdQrVaultDetail::zvd_qr_render_tile(
-            tiles[u], tile_mode, gray, canvas_w, canvas_w, canvas_h,
-            ox + (gx * static_cast<size_t>(n)), oy + (gy * static_cast<size_t>(n))
-        );
+    for (int gy_i = 0; gy_i < rows_i; ++gy_i) {
+        const size_t gy = static_cast<size_t>(gy_i);
+        const size_t row_base = gy * cols_sz;
+        if (row_base >= total_tiles) continue;
+        const size_t row_end = ((row_base + cols_sz) < total_tiles) ? (row_base + cols_sz) : total_tiles;
+        const size_t py = oy + (gy * tile_px);
+        size_t px = ox;
+        for (size_t u = row_base; u < row_end; ++u) {
+            ZvdQrVaultDetail::zvd_qr_render_tile(
+                tiles[u], tile_mode, gray, canvas_w, canvas_w, canvas_h, px, py
+            );
+            px += tile_px;
+        }
     }
 
     return ZvdQrVaultDetail::zvd_qr_encode_image_buffer(gray, canvas_w, canvas_h, fmt, out_img_buf, out_img_cap, out_img_len);
@@ -1372,7 +1577,7 @@ inline bool zvd_qr_vault_decode(
     if (!img_buf || !key.is_valid() || !scratch_buf || !out_payload) return false;
 
     constexpr size_t kHdrSz = sizeof(ZvdQrVaultDetail::ZvdQrVaultFrameHeader);
-    constexpr size_t kHdrWords = (kHdrSz + 1u) / 2u;
+    constexpr size_t kHdrWords = (kHdrSz + 1u) >> 1u;
     constexpr size_t kHdrTiles = kHdrWords * 7u;
     if (scratch_cap < (kHdrSz + 4096u)) return false;
 
@@ -1406,16 +1611,25 @@ inline bool zvd_qr_vault_decode(
         const size_t cols = static_cast<size_t>(ZvdQrVaultDetail::zvd_qr_grid_cols_for_mode(tm));
         if (max_mat_w < (cols * n) || max_mat_h < n) continue;
 
+        size_t gx = 0u;
+        size_t gy = 0u;
+        bool bad_hdr_tile = false;
         for (size_t t = 0u; t < kHdrTiles; ++t) {
-            const size_t gx = t % cols;
-            const size_t gy = t / cols;
             const uint8_t cls = ZvdQrVaultDetail::zvd_qr_classify_tile(
                 gray, w, w, h, (m + c) + (gx * n), (m + c) + (gy * n), tm
             );
-            if (cls > 4u) { hdr_tiles[0] = 0xFFu; break; }
+            if (cls > 4u) {
+                bad_hdr_tile = true;
+                break;
+            }
             hdr_tiles[t] = cls;
+            ++gx;
+            if (gx == cols) {
+                gx = 0u;
+                ++gy;
+            }
         }
-        if (hdr_tiles[0] > 4u) continue;
+        if (bad_hdr_tile) continue;
 
         ZvdQrVaultDetail::zvd_qr_tiles_to_stream(hdr_tiles, kHdrWords, hdr_bytes, sizeof(hdr_bytes));
         std::memcpy(&hdr, hdr_bytes, kHdrSz);
@@ -1441,7 +1655,7 @@ inline bool zvd_qr_vault_decode(
     const size_t wire_len = static_cast<size_t>(hdr.wire_packet_bytes);
     if (wire_len > (SIZE_MAX - kHdrSz)) return false;
     const size_t stream_bytes = kHdrSz + wire_len;
-    const size_t num_words = (stream_bytes + 1u) / 2u;
+    const size_t num_words = (stream_bytes + 1u) >> 1u;
     if (num_words > (SIZE_MAX / 7u)) return false;
     const size_t total_tiles = num_words * 7u;
     if (total_tiles > (cols * rows)) return false;
@@ -1452,28 +1666,36 @@ inline bool zvd_qr_vault_decode(
 
     const size_t ox = m + c;
     const size_t oy = m + c;
-    const int total_i = static_cast<int>(total_tiles);
+    const size_t tile_px = n;
+    const int rows_i = static_cast<int>(rows);
     std::atomic<bool> bad_tile{false};
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) if(total_i > 128)
+#pragma omp parallel for schedule(static) if(rows_i > 2)
 #endif
-    for (int idx = 0; idx < total_i; ++idx) {
-        const size_t u = static_cast<size_t>(idx);
-        const size_t gx = u % cols;
-        const size_t gy = u / cols;
-        const uint8_t cls = ZvdQrVaultDetail::zvd_qr_classify_tile(
-            gray, w, w, h, ox + (gx * n), oy + (gy * n), tile_mode
-        );
-        if (cls > 4u) {
-            bad_tile.store(true, std::memory_order_relaxed);
-        } else {
+    for (int gy_i = 0; gy_i < rows_i; ++gy_i) {
+        if (bad_tile.load(std::memory_order_relaxed)) continue;
+        const size_t gy = static_cast<size_t>(gy_i);
+        const size_t row_base = gy * cols;
+        if (row_base >= total_tiles) continue;
+        const size_t row_end = ((row_base + cols) < total_tiles) ? (row_base + cols) : total_tiles;
+        const size_t py = oy + (gy * tile_px);
+        size_t px = ox;
+        for (size_t u = row_base; u < row_end; ++u) {
+            const uint8_t cls = ZvdQrVaultDetail::zvd_qr_classify_tile(
+                gray, w, w, h, px, py, tile_mode
+            );
+            if (cls > 4u) {
+                bad_tile.store(true, std::memory_order_relaxed);
+                break;
+            }
             tiles[u] = cls;
+            px += tile_px;
         }
     }
     if (bad_tile.load(std::memory_order_relaxed)) return false;
 
     const size_t rem_after_tiles = scratch_cap - (gray_used + total_tiles);
-    const size_t stream_alloc = num_words * 2u;
+    const size_t stream_alloc = num_words << 1u;
     if (stream_alloc > rem_after_tiles) return false;
     uint8_t* stream_buf = tiles + total_tiles;
     ZvdQrVaultDetail::zvd_qr_tiles_to_stream(tiles, num_words, stream_buf, stream_alloc);
@@ -1484,9 +1706,9 @@ inline bool zvd_qr_vault_decode(
 
     const size_t rem_after_wire = rem_after_tiles - (kHdrSz + wire_len);
     if (hdr.fec3x_enabled != 0u) {
-        if ((wire_len % 3u) != 0u) return false;
-        const size_t dec_fec_len = wire_len / 3u;
-        if (dec_fec_len > rem_after_wire) return false;
+        size_t dec_fec_len = static_cast<size_t>((static_cast<uint64_t>(wire_len) * 43691ULL) >> 17u);
+        if ((dec_fec_len + 1u) * 3u <= wire_len) ++dec_fec_len;
+        if ((dec_fec_len * 3u) != wire_len || dec_fec_len > rem_after_wire) return false;
         uint8_t* fec_out = wire_buf + wire_len;
         size_t actual_fec = 0u;
         if (!ZvdQrVaultDetail::zvd_qr_fec3x_decode_majority(wire_buf, wire_len, fec_out, dec_fec_len, actual_fec)) {

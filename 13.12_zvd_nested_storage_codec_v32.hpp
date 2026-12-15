@@ -229,7 +229,7 @@ inline const char* zvd_codec_mode_name(ZvdCodecTopologyMode mode) noexcept {
 
 // === END OF SECTION 2 ===
 // =====================================================================
-// SECTION 3: PACKED DISK HEADER, LEVEL-2 CUBE, 20-BYTE DIR & WORKSPACE
+// SECTION 3.1: PACKED DISK STRUCTURES (.ZVD3) & BALL B^3 GEOMETRY
 // =====================================================================
 
 inline constexpr uint16_t ZVD_MICRO_FULL_SLOT_MASK = 0x3FFFu; // bits 0..13 cover all 14 slots
@@ -294,6 +294,52 @@ __attribute__((packed))
 #pragma pack(pop)
 #endif
 
+namespace ZvdNestedCodecDetail {
+
+struct BallCubeCoord {
+    uint8_t hemisphere;
+    uint8_t radial_shell;
+    uint8_t local_cube;
+    uint8_t zone_idx;
+};
+
+constexpr BallCubeCoord ball_coord_from_cube(size_t cube_idx) noexcept {
+    const size_t z = ((cube_idx >> 2u) * 21846u) >> 16u;
+    const uint8_t h = (z >= 3u) ? 1u : 0u;
+    const uint8_t r_shell = static_cast<uint8_t>(
+        z - ((static_cast<size_t>(h) << 1u) + static_cast<size_t>(h))
+    );
+    const uint8_t c_loc = static_cast<uint8_t>(
+        cube_idx - ((z << 3u) + (z << 2u))
+    );
+    return BallCubeCoord{
+        h,
+        r_shell,
+        c_loc,
+        static_cast<uint8_t>(z)
+    };
+}
+
+constexpr size_t ball_cubes_from_micros(size_t micro_count) noexcept {
+    return (micro_count == 0u)
+        ? 0u
+        : ((((micro_count + 11u) >> 2u) * 21846u) >> 16u);
+}
+
+constexpr uint8_t ball_active_shells_from_cubes(size_t cube_count) noexcept {
+    if (cube_count == 0u) return 0u;
+    if (cube_count <= 24u) return 1u;
+    if (cube_count <= 48u) return 2u;
+    return 3u;
+}
+
+} // namespace ZvdNestedCodecDetail
+
+// === END OF SECTION 3.1 ===
+// =====================================================================
+// SECTION 3.2: MACRO-CELL WORKSPACE, TARGETED RESET & DECLARATIONS
+// =====================================================================
+
 struct alignas(64) MacroCellWorkspace {
     ZvdCodecTopologyMode mode{ZvdCodecTopologyMode::STELLA_8_VERT};
     size_t l1_tetras{0};
@@ -302,6 +348,8 @@ struct alignas(64) MacroCellWorkspace {
     size_t slot_bytes{0};
     size_t active_cube_count{0};
     size_t active_micro_count{0};
+    uint8_t ball_active_shells{0};
+    bool metadata_primed{false};
     size_t raw_payload_bytes{0};
     size_t payload_used{0};
     uint64_t root_hash64{0};
@@ -316,6 +364,37 @@ struct alignas(64) MacroCellWorkspace {
     alignas(64) std::array<uint8_t, ZVD_MAX_MACRO_CELL_BYTES + 262144u> payload_arena{};
 
     inline void reset_metadata() noexcept {
+        if (!metadata_primed) {
+            cubes.fill(CubeLevel2Anchor{});
+            directory.fill(MicroTetraDirectoryEntry{});
+            metadata_primed = true;
+        } else {
+            const size_t safe_micros = (active_micro_count > ZVD_EDGE12_L3_MICROS)
+                ? ZVD_EDGE12_L3_MICROS
+                : active_micro_count;
+            const size_t micros_cubes = ZvdNestedCodecDetail::ball_cubes_from_micros(safe_micros);
+            const size_t raw_cubes = (active_cube_count > micros_cubes)
+                ? active_cube_count
+                : micros_cubes;
+            const size_t safe_cubes = (raw_cubes > ZVD_EDGE12_L2_CUBES)
+                ? ZVD_EDGE12_L2_CUBES
+                : raw_cubes;
+
+            const size_t clear_cubes = (safe_cubes <= cubes.size()) ? safe_cubes : cubes.size();
+            for (size_t i = 0u; i < clear_cubes; ++i) {
+                cubes[i] = CubeLevel2Anchor{};
+            }
+            const size_t clear_micros = (safe_micros <= directory.size()) ? safe_micros : directory.size();
+            for (size_t i = 0u; i < clear_micros; ++i) {
+                directory[i] = MicroTetraDirectoryEntry{};
+            }
+        }
+
+        const size_t clear_arena = (payload_used <= payload_arena.size()) ? payload_used : payload_arena.size();
+        if (clear_arena > 0u) {
+            std::memset(payload_arena.data(), 0, clear_arena);
+        }
+
         mode = ZvdCodecTopologyMode::STELLA_8_VERT;
         l1_tetras = 0;
         l2_cubes = 0;
@@ -323,6 +402,7 @@ struct alignas(64) MacroCellWorkspace {
         slot_bytes = 0;
         active_cube_count = 0;
         active_micro_count = 0;
+        ball_active_shells = 0;
         raw_payload_bytes = 0;
         payload_used = 0;
         root_hash64 = 0;
@@ -332,8 +412,6 @@ struct alignas(64) MacroCellWorkspace {
         router_petal5.fill(0);
         std::memset(&root_monolith, 0, sizeof(root_monolith));
         icosa_anchor_120.fill(0);
-        cubes.fill(CubeLevel2Anchor{});
-        directory.fill(MicroTetraDirectoryEntry{});
     }
 };
 
@@ -341,6 +419,7 @@ static_assert(sizeof(CubeLevel2Anchor) == 14u, "CubeLevel2Anchor must be 14 byte
 static_assert(sizeof(MicroTetraDirectoryEntry) == 20u, "MicroTetraDirectoryEntry must be 20 bytes");
 static_assert(sizeof(MacroCellDiskHeader) == 550u, "MacroCellDiskHeader must be 550 bytes");
 static_assert(alignof(MacroCellWorkspace) == 64u, "MacroCellWorkspace must be 64-byte aligned");
+
 inline bool zvd_nested_encode_macro_cell(
     const uint8_t* data,
     size_t len,
@@ -391,9 +470,9 @@ struct ZvdSphericalCoord {
 static_assert(sizeof(ZvdSphericalCoord) == 8u, "ZvdSphericalCoord fallback must be 8 bytes");
 #endif
 
-// === END OF SECTION 3 ===
+// === END OF SECTION 3.2 ===
 // =====================================================================
-// SECTION 4.1: GEOMETRY DIMS, BASE-5, TETRA SPLIT & LGZ345 ENCODE
+// SECTION 4.1.1: GEOMETRY DIMS & BALL-CUBE BASE-5 VERTEX CODEC
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
@@ -447,7 +526,9 @@ inline uint16_t pack_vertices_base5(int8_t v0, int8_t v1, int8_t v2, int8_t v3) 
 }
 
 inline void unpack_vertices_base5(uint16_t code, int8_t out_v[4]) noexcept {
-    const uint32_t q0 = static_cast<uint32_t>(code % 625u);
+    const uint32_t q0 = (code >= 625u)
+        ? static_cast<uint32_t>(code - 625u)
+        : static_cast<uint32_t>(code);
     const uint32_t q1 = (q0 * 205u) >> 10u;
     out_v[0] = static_cast<int8_t>(static_cast<int>(q0 - ((q1 << 2u) + q1)) - 2);
 
@@ -461,81 +542,100 @@ inline void unpack_vertices_base5(uint16_t code, int8_t out_v[4]) noexcept {
     out_v[3] = static_cast<int8_t>(static_cast<int>(q3 - ((q4 << 2u) + q4)) - 2);
 }
 
+inline void derive_4_vertices_ball_cube_p5(
+    const ZVD_Monolith334& monolith,
+    const CubeLevel2Anchor& cube_anchor,
+    uint16_t geo_id,
+    int8_t out_vp[4]
+) noexcept {
+    if (!out_vp) return;
+
+    const size_t gid = static_cast<size_t>(geo_id);
+    const size_t c_idx = ((gid >> 2u) * 21846u) >> 16u;
+    const size_t m_loc = gid - ((c_idx << 3u) + (c_idx << 2u));
+    const BallCubeCoord ball = ball_coord_from_cube(c_idx);
+
+    const size_t cv_idx = m_loc & 7u;
+    const size_t cf_idx = 8u + (m_loc & 3u) + (m_loc >> 3u);
+    const uint8_t ca_v = cube_anchor.data[cv_idx];
+    const uint8_t ca_f = cube_anchor.data[cf_idx];
+
+    const size_t m_idx = (
+        (gid * 7u) +
+        (static_cast<size_t>(ball.zone_idx) * 19u) +
+        (static_cast<size_t>(ca_v) >> 1u)
+    ) & 127u;
+    const uint8_t mf = monolith.face_packed[m_idx];
+    const uint8_t mv = monolith.vertex_packed[m_idx];
+
+    const uint64_t sig_ball =
+        (static_cast<uint64_t>(ball.hemisphere) << 40u) |
+        (static_cast<uint64_t>(ball.radial_shell) << 32u) |
+        (static_cast<uint64_t>(ball.local_cube) << 24u) |
+        (static_cast<uint64_t>(m_loc) << 16u) |
+        (static_cast<uint64_t>(ca_v) << 8u) |
+        static_cast<uint64_t>(ca_f);
+
+    const uint64_t sig_mono =
+        (static_cast<uint64_t>(mf) << 8u) |
+        static_cast<uint64_t>(mv) |
+        (static_cast<uint64_t>(gid) << 16u);
+
+    const uint64_t lgz =
+        (3ULL * sig_ball) +
+        (4ULL * sig_mono) +
+        (5ULL * (sig_ball ^ sig_mono)) +
+        150ULL;
+
+    uint32_t acc = static_cast<uint32_t>((lgz ^ (lgz >> 19u) ^ (lgz >> 37u)) & 0xFFFFu);
+    for (size_t k = 0u; k < 4u; ++k) {
+        const uint32_t q = (acc * 205u) >> 10u;
+        const uint32_t d = acc - ((q << 2u) + q);
+        out_vp[k] = zvd_lukasiewicz_clamp(static_cast<int>(d) - 2);
+        acc = q + static_cast<uint32_t>((lgz >> ((k + 1u) * 8u)) & 0xFFu);
+    }
+}
+
 inline int8_t derive_vertex_p5_from_monolith(
     const ZVD_Monolith334& monolith,
     uint16_t geo_id,
     uint16_t vertex_slot
 ) noexcept {
-    const size_t idx = (static_cast<size_t>(geo_id) * 7u + static_cast<size_t>(vertex_slot) * 19u) % 166u;
-    uint8_t code = ((vertex_slot & 1u) == 0u) ? monolith.vertex_packed[idx] : monolith.face_packed[idx];
+    const size_t gid = static_cast<size_t>(geo_id);
+    const size_t vslot = static_cast<size_t>(vertex_slot);
+    const size_t idx = ((gid * 7u) + (vslot * 19u)) & 127u;
+    uint8_t code = ((vertex_slot & 1u) == 0u)
+        ? monolith.vertex_packed[idx]
+        : monolith.face_packed[idx];
     if (code >= 125u) code = static_cast<uint8_t>(code - 125u);
+
     int8_t tri[3]{0, 0, 0};
     ::zvd_unpack_base5_triplet(code, tri);
-    const size_t lane = (static_cast<size_t>(geo_id) + static_cast<size_t>(vertex_slot)) % 3u;
+
+    const size_t x = gid + vslot;
+    const size_t q3 = (x * 21846u) >> 16u;
+    const size_t lane = x - ((q3 << 1u) + q3);
     return zvd_lukasiewicz_clamp(tri[lane]);
 }
 
-inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
-    if (!buf || len < 40u || len > ZVD_MAX_MICRO_RAW_BYTES + 2048u) return;
+// === END OF SECTION 4.1.1 ===
+// =====================================================================
+// SECTION 4.1.2: ADAPTIVE LGZ345 WIRE SIZING & ENCODER (ZERO-DIV)
+// =====================================================================
 
-    alignas(64) uint8_t tmp[ZVD_MAX_MICRO_RAW_BYTES + 2048u];
-    const size_t quads = len >> 2u;
-    const size_t rem = len & 3u;
-
-    uint8_t* p0 = tmp;
-    uint8_t* p1 = tmp + quads;
-    uint8_t* p2 = tmp + (quads * 2u);
-    uint8_t* p3 = tmp + (quads * 3u);
-
-    const uint8_t* src = buf;
-    for (size_t q = 0u; q < quads; ++q) {
-        const size_t off = q << 2u;
-        p0[q] = src[off + 0u];
-        p1[q] = src[off + 1u];
-        p2[q] = src[off + 2u];
-        p3[q] = src[off + 3u];
-    }
-    if (rem != 0u) {
-        const size_t tail_off = quads << 2u;
-        for (size_t r = 0u; r < rem; ++r) {
-            tmp[tail_off + r] = src[tail_off + r];
-        }
-    }
-    std::memcpy(buf, tmp, len);
+constexpr void divmod3_u32(uint32_t x, uint32_t& q3, uint32_t& rem3) noexcept {
+    q3 = (x * 43691u) >> 17u;
+    rem3 = x - ((q3 << 1u) + q3);
 }
 
-inline void tetra_plane_split_inverse(uint8_t* buf, size_t len) noexcept {
-    if (!buf || len < 40u || len > ZVD_MAX_MICRO_RAW_BYTES + 2048u) return;
-
-    alignas(64) uint8_t tmp[ZVD_MAX_MICRO_RAW_BYTES + 2048u];
-    std::memcpy(tmp, buf, len);
-
-    const size_t quads = len >> 2u;
-    const size_t rem = len & 3u;
-
-    const uint8_t* p0 = tmp;
-    const uint8_t* p1 = tmp + quads;
-    const uint8_t* p2 = tmp + (quads * 2u);
-    const uint8_t* p3 = tmp + (quads * 3u);
-
-    uint8_t* dst = buf;
-    for (size_t q = 0u; q < quads; ++q) {
-        const size_t off = q << 2u;
-        dst[off + 0u] = p0[q];
-        dst[off + 1u] = p1[q];
-        dst[off + 2u] = p2[q];
-        dst[off + 3u] = p3[q];
-    }
-    if (rem != 0u) {
-        const size_t tail_off = quads << 2u;
-        for (size_t r = 0u; r < rem; ++r) {
-            dst[tail_off + r] = tmp[tail_off + r];
-        }
-    }
+constexpr void divmod5_u32(uint32_t x, uint32_t& q5, uint32_t& rem5) noexcept {
+    q5 = (x * 52429u) >> 18u;
+    rem5 = x - ((q5 << 2u) + q5);
 }
 
 inline size_t calc_lgz_wire_size(uint8_t base_id, size_t raw_len) noexcept {
-    if (raw_len == 0u) return 0u;
+    if (raw_len == 0u || raw_len > 65535u) return 0u;
+    const uint32_t len32 = static_cast<uint32_t>(raw_len);
     switch (base_id) {
         case 2u: {
             const size_t blocks = raw_len >> 3u;
@@ -543,9 +643,9 @@ inline size_t calc_lgz_wire_size(uint8_t base_id, size_t raw_len) noexcept {
             return 4u + 2u + blocks + rem;
         }
         case 3u: {
-            const size_t blocks = raw_len / 5u;
-            const size_t rem = raw_len % 5u;
-            return 4u + blocks + rem;
+            uint32_t q5 = 0u, rem5 = 0u;
+            divmod5_u32(len32, q5, rem5);
+            return 4u + static_cast<size_t>(q5) + static_cast<size_t>(rem5);
         }
         case 4u: {
             const size_t blocks = raw_len >> 2u;
@@ -553,9 +653,9 @@ inline size_t calc_lgz_wire_size(uint8_t base_id, size_t raw_len) noexcept {
             return 4u + blocks + rem;
         }
         case 5u: {
-            const size_t blocks = raw_len / 3u;
-            const size_t rem = raw_len % 3u;
-            return 4u + blocks + rem;
+            uint32_t q3 = 0u, rem3 = 0u;
+            divmod3_u32(len32, q3, rem3);
+            return 4u + static_cast<size_t>(q3) + static_cast<size_t>(rem3);
         }
         default:
             return 0u;
@@ -570,7 +670,7 @@ inline bool lgz345_encode_adaptive(
     size_t& out_len
 ) noexcept {
     out_len = 0u;
-    if (!src || !dst || src_len < 8u || dst_cap < 8u) return false;
+    if (!src || !dst || src_len < 8u || src_len > 65535u || dst_cap < 8u) return false;
 
     bool ok2 = true;
     bool ok3 = true;
@@ -614,6 +714,8 @@ inline bool lgz345_encode_adaptive(
             const unsigned d5 = static_cast<unsigned>(s + 2);
             if (d5 > 4u) ok5 = false;
         }
+
+        if (!ok2 && !ok3 && !ok4 && !ok5) break;
     }
 
     uint8_t best_base = 0u;
@@ -652,11 +754,17 @@ inline bool lgz345_encode_adaptive(
         return false;
     }
 
+    const uint32_t len32 = static_cast<uint32_t>(src_len);
+    uint32_t q5 = 0u, rem5 = 0u;
+    uint32_t q3 = 0u, rem3 = 0u;
+    divmod5_u32(len32, q5, rem5);
+    divmod3_u32(len32, q3, rem3);
+
     size_t rem = 0u;
     if (best_base == 2u) rem = src_len & 7u;
-    else if (best_base == 3u) rem = src_len % 5u;
+    else if (best_base == 3u) rem = static_cast<size_t>(rem5);
     else if (best_base == 4u) rem = src_len & 3u;
-    else rem = src_len % 3u;
+    else rem = static_cast<size_t>(rem3);
 
     dst[0] = 0x4Cu; // 'L'
     dst[1] = 0x47u; // 'G'
@@ -688,7 +796,7 @@ inline bool lgz345_encode_adaptive(
             pos += rem;
         }
     } else if (best_base == 3u) {
-        const size_t blocks = src_len / 5u;
+        const size_t blocks = static_cast<size_t>(q5);
         size_t idx = 0u;
         for (size_t blk = 0u; blk < blocks; ++blk) {
             const unsigned t0 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 0u])) + 1);
@@ -721,7 +829,7 @@ inline bool lgz345_encode_adaptive(
             pos += rem;
         }
     } else {
-        const size_t blocks = src_len / 3u;
+        const size_t blocks = static_cast<size_t>(q3);
         size_t idx = 0u;
         for (size_t blk = 0u; blk < blocks; ++blk) {
             const unsigned u0 = static_cast<unsigned>(static_cast<int>(static_cast<int8_t>(src[idx + 0u])) + 2);
@@ -740,6 +848,8 @@ inline bool lgz345_encode_adaptive(
     out_len = pos;
     return (pos == best_wire) && (pos < src_len);
 }
+
+// === END OF SECTION 4.1.2 ===
 // =====================================================================
 // SECTION 4.2: LGZ345 DECODE & HUYGENS DOUBLE-ICOSA TRANSFORM
 // =====================================================================
@@ -1110,71 +1220,10 @@ inline void pyth_345_transform_buffer(
 
 // === END OF SECTION 4 ===
 // =====================================================================
-// SECTION 5: KEYS, ANCHORS, LEHMER S5 & WAVE64 HUYGENS CRYPT (V35.0)
+// SECTION 5.1: HORNER-ZAVODYUK POLYNOMIAL, LGZ 3-4-5 & WAVE64 CRYPT
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
-
-namespace {
-
-inline void write_hex_u64(char* dst, uint64_t val) noexcept {
-    static constexpr char kHex[16] = {
-        '0', '1', '2', '3', '4', '5', '6', '7',
-        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
-    };
-    for (size_t i = 0u; i < 16u; ++i) {
-        const size_t shift = (15u - i) * 4u;
-        dst[i] = kHex[static_cast<size_t>((val >> shift) & 0x0FULL)];
-    }
-}
-
-inline uint64_t horner_step_s5(uint64_t state, uint64_t mix) noexcept {
-    static constexpr uint64_t kHornerAdd =
-        static_cast<uint64_t>(ZVD_CODEC_FACT_5) +
-        static_cast<uint64_t>(ZVD_CODEC_FACT_4) +
-        static_cast<uint64_t>(ZVD_CODEC_FACT_3) +
-        static_cast<uint64_t>(ZVD_CODEC_FACT_2);
-    uint64_t s = state * static_cast<uint64_t>(ZVD_CODEC_S5_BASE) + kHornerAdd + mix;
-    s ^= (s >> 27u);
-    return s;
-}
-
-inline void swap_u64(uint64_t& a, uint64_t& b) noexcept {
-    const uint64_t tmp = a;
-    a = b;
-    b = tmp;
-}
-
-inline void decompose_lehmer_s5(
-    uint32_t lehmer_idx,
-    uint32_t& out_d4,
-    uint32_t& out_d3,
-    uint32_t& out_d2,
-    uint32_t& out_d1
-) noexcept {
-    uint32_t rem = (lehmer_idx < 120u) ? lehmer_idx : (lehmer_idx % 120u);
-    uint32_t d4 = 0u;
-    while (rem >= 24u) {
-        rem -= 24u;
-        ++d4;
-    }
-    uint32_t d3 = 0u;
-    while (rem >= 6u) {
-        rem -= 6u;
-        ++d3;
-    }
-    uint32_t d2 = 0u;
-    while (rem >= 2u) {
-        rem -= 2u;
-        ++d2;
-    }
-    out_d4 = d4;
-    out_d3 = d3;
-    out_d2 = d2;
-    out_d1 = rem;
-}
-
-} // namespace
 
 inline uint64_t rotl64_s5(uint64_t x, unsigned r) noexcept {
     const unsigned s = r & 63u;
@@ -1184,6 +1233,64 @@ inline uint64_t rotl64_s5(uint64_t x, unsigned r) noexcept {
 inline uint64_t rotr64_s5(uint64_t x, unsigned r) noexcept {
     const unsigned s = r & 63u;
     return (s == 0u) ? x : ((x >> s) | (x << (64u - s)));
+}
+
+namespace {
+
+inline void write_hex_u64(char* dst, uint64_t val) noexcept {
+    for (size_t i = 0u; i < 16u; ++i) {
+        const unsigned shift = static_cast<unsigned>((15u - i) * 4u);
+        const uint8_t nib = static_cast<uint8_t>((val >> shift) & 0x0Fu);
+        dst[i] = static_cast<char>((nib < 10u) ? ('0' + nib) : ('a' + (nib - 10u)));
+    }
+}
+
+} // namespace
+
+inline uint64_t horner_zavodyuk_step(uint64_t state, uint64_t mix, unsigned degree) noexcept {
+    const unsigned d = (degree < 2u) ? 2u : ((degree > 5u) ? 5u : degree);
+
+    uint64_t mult = 150ULL;
+    unsigned rot_bits = 56u;
+    uint64_t bridge = 0ULL;
+
+    if (d == 2u) {
+        mult = 5ULL;
+        rot_bits = 2u;
+    } else if (d == 3u) {
+        mult = 28ULL;
+        rot_bits = 6u;
+    } else if (d == 4u) {
+        mult = 257ULL;
+        rot_bits = 24u;
+    } else {
+        mult = 150ULL;
+        rot_bits = 56u;
+        bridge = 152ULL;
+    }
+
+    static constexpr uint64_t kFactSum =
+        static_cast<uint64_t>(ZVD_CODEC_FACT_5) +
+        static_cast<uint64_t>(ZVD_CODEC_FACT_4) +
+        static_cast<uint64_t>(ZVD_CODEC_FACT_3) +
+        static_cast<uint64_t>(ZVD_CODEC_FACT_2);
+
+    uint64_t s = state;
+    for (unsigned k = 1u; k <= d; ++k) {
+        const uint64_t term =
+            (3ULL * s) +
+            (4ULL * mix) +
+            (5ULL * (s ^ mix)) +
+            kFactSum +
+            (bridge * static_cast<uint64_t>(k));
+        s = rotl64_s5((s * mult) + term, rot_bits + k);
+        s ^= (s >> 27u);
+    }
+    return s;
+}
+
+inline uint64_t horner_step_s5(uint64_t state, uint64_t mix) noexcept {
+    return horner_zavodyuk_step(state, mix, 5u);
 }
 
 inline void derive_coupled_slot_state64(
@@ -1221,7 +1328,7 @@ inline void derive_coupled_slot_state64(
                 (static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[a]) + 2)) << 0u) |
                 (static_cast<uint64_t>(static_cast<uint8_t>(zvd_lukasiewicz_clamp(verts_p5[b]) + 2)) << 8u) |
                 (static_cast<uint64_t>(e) << 16u);
-            h0 = horner_step_s5(h0, edge_mix);
+            h0 = horner_zavodyuk_step(h0, edge_mix, 4u);
         }
         h1 ^= (v_pack << 40u);
     }
@@ -1235,72 +1342,14 @@ inline void derive_coupled_slot_state64(
                 ++chunk;
             }
             std::memcpy(&word, master_key + pos, chunk);
-            h0 = horner_step_s5(h0, word ^ static_cast<uint64_t>(pos));
-            h1 = horner_step_s5(h1, rotl64_s5(word, 11u));
+            h0 = horner_zavodyuk_step(h0, word ^ static_cast<uint64_t>(pos), 5u);
+            h1 = horner_zavodyuk_step(h1, rotl64_s5(word, 11u), 5u);
             pos += chunk;
         }
     }
 
-    out_k0 = horner_step_s5(h0, h1 ^ 0x9E3779B97F4A7C15ULL);
-    out_k1 = horner_step_s5(h1, out_k0 ^ 0xBF58476D1CE4E5B9ULL);
-}
-
-inline uint64_t lehmer_s5_permute_forward(uint64_t w, uint32_t lehmer_idx) noexcept {
-    uint32_t d4 = 0u;
-    uint32_t d3 = 0u;
-    uint32_t d2 = 0u;
-    uint32_t d1 = 0u;
-    decompose_lehmer_s5(lehmer_idx, d4, d3, d2, d1);
-
-    uint64_t lane[5]{
-        (w >> 0u)  & 0x0FFFULL,
-        (w >> 12u) & 0x0FFFULL,
-        (w >> 24u) & 0x0FFFULL,
-        (w >> 36u) & 0x0FFFULL,
-        (w >> 48u) & 0x0FFFULL
-    };
-    const uint64_t top4 = w & 0xF000000000000000ULL;
-
-    swap_u64(lane[4], lane[4u - d4]);
-    swap_u64(lane[3], lane[3u - d3]);
-    swap_u64(lane[2], lane[2u - d2]);
-    swap_u64(lane[1], lane[1u - d1]);
-
-    return lane[0] |
-           (lane[1] << 12u) |
-           (lane[2] << 24u) |
-           (lane[3] << 36u) |
-           (lane[4] << 48u) |
-           top4;
-}
-
-inline uint64_t lehmer_s5_permute_inverse(uint64_t w, uint32_t lehmer_idx) noexcept {
-    uint32_t d4 = 0u;
-    uint32_t d3 = 0u;
-    uint32_t d2 = 0u;
-    uint32_t d1 = 0u;
-    decompose_lehmer_s5(lehmer_idx, d4, d3, d2, d1);
-
-    uint64_t lane[5]{
-        (w >> 0u)  & 0x0FFFULL,
-        (w >> 12u) & 0x0FFFULL,
-        (w >> 24u) & 0x0FFFULL,
-        (w >> 36u) & 0x0FFFULL,
-        (w >> 48u) & 0x0FFFULL
-    };
-    const uint64_t top4 = w & 0xF000000000000000ULL;
-
-    swap_u64(lane[1], lane[1u - d1]);
-    swap_u64(lane[2], lane[2u - d2]);
-    swap_u64(lane[3], lane[3u - d3]);
-    swap_u64(lane[4], lane[4u - d4]);
-
-    return lane[0] |
-           (lane[1] << 12u) |
-           (lane[2] << 24u) |
-           (lane[3] << 36u) |
-           (lane[4] << 48u) |
-           top4;
+    out_k0 = horner_zavodyuk_step(h0, h1 ^ 0x9E3779B97F4A7C15ULL, 5u);
+    out_k1 = horner_zavodyuk_step(h1, out_k0 ^ 0xBF58476D1CE4E5B9ULL, 5u);
 }
 
 inline void wave64_huygens_lehmer_crypt_buffer(
@@ -1313,114 +1362,67 @@ inline void wave64_huygens_lehmer_crypt_buffer(
 ) noexcept {
     if (!buf || len == 0u) return;
 
+    const unsigned deg = 2u + (static_cast<unsigned>(k0 ^ static_cast<uint64_t>(geo_id)) & 3u);
     const size_t blocks = len >> 3u;
     const size_t tail = len & 7u;
-    static constexpr uint32_t kPyth[3] = {3u, 4u, 5u};
 
-    uint64_t wave1 = horner_step_s5(k0 ^ static_cast<uint64_t>(geo_id), k1 ^ static_cast<uint64_t>(len));
-    uint32_t l_idx1 = (static_cast<uint32_t>(geo_id) * 23u) % 120u;
-
-    uint64_t wave2 = horner_step_s5(k1 ^ static_cast<uint64_t>(geo_id), k0 + static_cast<uint64_t>(len));
-    uint32_t l_idx2 = (static_cast<uint32_t>(geo_id) * 37u) % 120u;
+    uint64_t wave1 = horner_zavodyuk_step(
+        k0 ^ static_cast<uint64_t>(geo_id),
+        k1 ^ static_cast<uint64_t>(len),
+        deg
+    );
+    uint64_t wave2 = horner_zavodyuk_step(
+        k1 ^ static_cast<uint64_t>(geo_id),
+        k0 + static_cast<uint64_t>(len),
+        deg
+    );
 
     if (forward) {
-        unsigned p3 = 0u;
         for (size_t i = 0u; i < blocks; ++i) {
-            uint64_t w = 0ULL;
-            std::memcpy(&w, buf + (i * 8u), 8u);
+            uint64_t w_in = 0ULL;
+            std::memcpy(&w_in, buf + (i << 3u), sizeof(w_in));
 
-            w = w + wave1;
-            w = lehmer_s5_permute_forward(w, l_idx1);
-            const uint32_t rot1 = ((kPyth[p3] * 6u) + static_cast<uint32_t>(wave1 & 31u)) & 63u;
-            w = rotl64_s5(w, rot1) ^ k1;
+            const uint64_t lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+            const uint32_t rot = static_cast<uint32_t>((lgz + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
+            const uint64_t w_out = rotl64_s5((w_in + wave1) ^ lgz, rot) ^ wave2;
 
-            std::memcpy(buf + (i * 8u), &w, 8u);
-
-            wave1 = horner_step_s5(wave1, w);
-            l_idx1 += 23u;
-            if (l_idx1 >= 120u) l_idx1 -= 120u;
-            if (++p3 == 3u) p3 = 0u;
-        }
-
-        unsigned p3_rev = 0u;
-        for (size_t i = blocks; i > 0u; --i) {
-            const size_t idx = i - 1u;
-            uint64_t w = 0ULL;
-            std::memcpy(&w, buf + (idx * 8u), 8u);
-
-            w = w + wave2;
-            w = lehmer_s5_permute_forward(w, l_idx2);
-            const uint32_t rot2 = ((kPyth[p3_rev] * 6u) + static_cast<uint32_t>(wave2 & 31u)) & 63u;
-            w = rotl64_s5(w, rot2) ^ k0;
-
-            std::memcpy(buf + (idx * 8u), &w, 8u);
-
-            wave2 = horner_step_s5(wave2, w);
-            l_idx2 += 37u;
-            if (l_idx2 >= 120u) l_idx2 -= 120u;
-            if (++p3_rev == 3u) p3_rev = 0u;
-        }
-
-        if (tail > 0u) {
-            const uint64_t tail_key = horner_step_s5(wave1, wave2);
-            const size_t base = blocks * 8u;
-            for (size_t r = 0u; r < tail; ++r) {
-                buf[base + r] = static_cast<uint8_t>(
-                    buf[base + r] + static_cast<uint8_t>((tail_key >> (r * 8u)) & 0xFFu)
-                );
-            }
+            std::memcpy(buf + (i << 3u), &w_out, sizeof(w_out));
+            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz, deg);
+            wave2 = rotl64_s5(wave2 ^ w_in, 24u) + ((3ULL * w_in) + (4ULL * wave1) + 150ULL);
         }
     } else {
-        unsigned p3_rev = 0u;
-        for (size_t i = blocks; i > 0u; --i) {
-            const size_t idx = i - 1u;
-            uint64_t w_cipher = 0ULL;
-            std::memcpy(&w_cipher, buf + (idx * 8u), 8u);
-
-            const uint64_t next_wave2 = horner_step_s5(wave2, w_cipher);
-            const uint32_t rot2 = ((kPyth[p3_rev] * 6u) + static_cast<uint32_t>(wave2 & 31u)) & 63u;
-            uint64_t w = rotr64_s5(w_cipher ^ k0, rot2);
-            w = lehmer_s5_permute_inverse(w, l_idx2);
-            w = w - wave2;
-
-            std::memcpy(buf + (idx * 8u), &w, 8u);
-
-            wave2 = next_wave2;
-            l_idx2 += 37u;
-            if (l_idx2 >= 120u) l_idx2 -= 120u;
-            if (++p3_rev == 3u) p3_rev = 0u;
-        }
-
-        unsigned p3 = 0u;
         for (size_t i = 0u; i < blocks; ++i) {
-            uint64_t w_mid = 0ULL;
-            std::memcpy(&w_mid, buf + (i * 8u), 8u);
+            uint64_t w_out = 0ULL;
+            std::memcpy(&w_out, buf + (i << 3u), sizeof(w_out));
 
-            const uint64_t next_wave1 = horner_step_s5(wave1, w_mid);
-            const uint32_t rot1 = ((kPyth[p3] * 6u) + static_cast<uint32_t>(wave1 & 31u)) & 63u;
-            uint64_t w = rotr64_s5(w_mid ^ k1, rot1);
-            w = lehmer_s5_permute_inverse(w, l_idx1);
-            w = w - wave1;
+            const uint64_t lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+            const uint32_t rot = static_cast<uint32_t>((lgz + (wave1 & 31ULL) + ((i & 3u) * 6u)) & 63ULL);
+            const uint64_t w_in = (rotr64_s5(w_out ^ wave2, rot) ^ lgz) - wave1;
 
-            std::memcpy(buf + (i * 8u), &w, 8u);
-
-            wave1 = next_wave1;
-            l_idx1 += 23u;
-            if (l_idx1 >= 120u) l_idx1 -= 120u;
-            if (++p3 == 3u) p3 = 0u;
+            std::memcpy(buf + (i << 3u), &w_in, sizeof(w_in));
+            wave1 = horner_zavodyuk_step(wave1, w_in ^ lgz, deg);
+            wave2 = rotl64_s5(wave2 ^ w_in, 24u) + ((3ULL * w_in) + (4ULL * wave1) + 150ULL);
         }
+    }
 
-        if (tail > 0u) {
-            const uint64_t tail_key = horner_step_s5(wave1, wave2);
-            const size_t base = blocks * 8u;
-            for (size_t r = 0u; r < tail; ++r) {
-                buf[base + r] = static_cast<uint8_t>(
-                    buf[base + r] - static_cast<uint8_t>((tail_key >> (r * 8u)) & 0xFFu)
-                );
-            }
+    if (tail > 0u) {
+        const uint64_t tail_lgz = (3ULL * wave1) + (4ULL * wave2) + (5ULL * (wave1 ^ wave2)) + 150ULL;
+        const uint64_t tail_key = horner_zavodyuk_step(wave1 ^ tail_lgz, wave2, deg);
+        const size_t base = blocks << 3u;
+        for (size_t r = 0u; r < tail; ++r) {
+            const uint8_t k_byte = static_cast<uint8_t>((tail_key >> (r << 3u)) & 0xFFu);
+            buf[base + r] = forward
+                ? static_cast<uint8_t>(buf[base + r] + k_byte)
+                : static_cast<uint8_t>(buf[base + r] - k_byte);
         }
     }
 }
+
+// === END OF SECTION 5.1 ===
+
+// =====================================================================
+// SECTION 5.2: SLOT KEYS, ICOSA/CUBE ANCHORS & INTEGRITY HASH
+// =====================================================================
 
 inline void build_coupled_slot_key(
     const char* master_key,
@@ -1581,35 +1583,6 @@ inline void build_cube_anchor_14(
     std::memcpy(out_cube.data, bytes16, ZVD_CUBE_ANCHOR_BYTES);
 }
 
-inline uint32_t compute_coupled_micro_tag32(
-    uint16_t geo_id,
-    uint16_t vertex_base5_code,
-    uint16_t slot_mask,
-    uint16_t raw_micro_bytes,
-    uint32_t stored_len_and_flags,
-    const CubeLevel2Anchor& cube_anchor,
-    const uint8_t* wire_data,
-    size_t wire_len
-) noexcept {
-    uint64_t h =
-        (static_cast<uint64_t>(geo_id) << 0u) |
-        (static_cast<uint64_t>(vertex_base5_code) << 16u) |
-        (static_cast<uint64_t>(slot_mask) << 32u) |
-        (static_cast<uint64_t>(raw_micro_bytes) << 48u);
-    h = horner_step_s5(h, static_cast<uint64_t>(stored_len_and_flags));
-
-    uint64_t c_word = 0ULL;
-    std::memcpy(&c_word, cube_anchor.data, (ZVD_CUBE_ANCHOR_BYTES < 8u) ? ZVD_CUBE_ANCHOR_BYTES : 8u);
-    h = horner_step_s5(h, c_word);
-
-    if (wire_data && wire_len > 0u) {
-        const uint64_t body_h = zvd_fast_hash64(wire_data, wire_len);
-        h = horner_step_s5(h, body_h);
-    }
-
-    return static_cast<uint32_t>(h ^ (h >> 32u));
-}
-
 inline uint64_t compute_header_integrity_hash(const MacroCellDiskHeader& hdr) noexcept {
     MacroCellDiskHeader copy = hdr;
     copy.header_hash64 = 0ULL;
@@ -1618,12 +1591,22 @@ inline uint64_t compute_header_integrity_hash(const MacroCellDiskHeader& hdr) no
 
 } // namespace ZvdNestedCodecDetail
 
-// === END OF SECTION 5 ===
+// === END OF SECTION 5.2 ===
 // =====================================================================
-// SECTION 6: HOT-PATH MICRO-TETRA 14-SLOT PACK & UNPACK (SINGLE-PASS / ZERO-HEAP)
+// SECTION 6.1: BALL B^3 + LGZ 3-4-5 ANALYTICS, PLANE SPLIT & TAG32
 // =====================================================================
+#include <bit>
 
 namespace ZvdNestedCodecDetail {
+
+struct MicroTetraAnalysis {
+    uint8_t min_val;
+    uint8_t max_val;
+    size_t  zero_count;
+    bool    try_lgz;
+    bool    try_lz4;
+    bool    egypt_resonance;
+};
 
 inline uint32_t egypt_345_hypot_u32(uint32_t a, uint32_t b) noexcept {
     const uint32_t hi = (a >= b) ? a : b;
@@ -1631,8 +1614,6 @@ inline uint32_t egypt_345_hypot_u32(uint32_t a, uint32_t b) noexcept {
     if (hi == 0u) return 0u;
     if (lo == 0u) return hi;
 
-    // 3-4-5 / integer Euclidean-safe norm estimate without division or float:
-    // max(hi + (lo >> 1), (hi * 7 + lo * 5) / 8)
     const uint64_t h64 = static_cast<uint64_t>(hi);
     const uint64_t l64 = static_cast<uint64_t>(lo);
     const uint64_t approx_a = h64 + (l64 >> 1u);
@@ -1641,21 +1622,89 @@ inline uint32_t egypt_345_hypot_u32(uint32_t a, uint32_t b) noexcept {
     return static_cast<uint32_t>(res);
 }
 
-inline void analyze_micro_tetra_single_pass(
+inline void tetra_plane_split_forward(uint8_t* buf, size_t len) noexcept {
+    static constexpr size_t kMaxSplitBytes = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
+    if (!buf || len < 4u || len > kMaxSplitBytes) return;
+
+    const size_t full_quads = len >> 2u;
+    const size_t rem = len & 3u;
+    const size_t quad_bytes = full_quads << 2u;
+
+    alignas(64) uint8_t tmp[kMaxSplitBytes];
+    uint8_t* p0 = tmp;
+    uint8_t* p1 = p0 + full_quads;
+    uint8_t* p2 = p1 + full_quads;
+    uint8_t* p3 = p2 + full_quads;
+
+    for (size_t q = 0u; q < full_quads; ++q) {
+        uint32_t qword = 0u;
+        std::memcpy(&qword, buf + (q << 2u), 4u);
+        p0[q] = static_cast<uint8_t>(qword & 0xFFu);
+        p1[q] = static_cast<uint8_t>((qword >> 8u) & 0xFFu);
+        p2[q] = static_cast<uint8_t>((qword >> 16u) & 0xFFu);
+        p3[q] = static_cast<uint8_t>((qword >> 24u) & 0xFFu);
+    }
+
+    std::memcpy(buf, tmp, quad_bytes);
+
+    for (size_t r = 0u; r < rem; ++r) {
+        buf[quad_bytes + r] = static_cast<uint8_t>(buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
+    }
+}
+
+inline void tetra_plane_split_inverse(uint8_t* buf, size_t len) noexcept {
+    static constexpr size_t kMaxSplitBytes = ZVD_MAX_MICRO_RAW_BYTES + 2048u;
+    if (!buf || len < 4u || len > kMaxSplitBytes) return;
+
+    const size_t full_quads = len >> 2u;
+    const size_t rem = len & 3u;
+    const size_t quad_bytes = full_quads << 2u;
+
+    alignas(64) uint8_t rebuilt[kMaxSplitBytes];
+    const uint8_t* s0 = buf;
+    const uint8_t* s1 = s0 + full_quads;
+    const uint8_t* s2 = s1 + full_quads;
+    const uint8_t* s3 = s2 + full_quads;
+
+    for (size_t q = 0u; q < full_quads; ++q) {
+        const uint32_t qword =
+            static_cast<uint32_t>(s0[q]) |
+            (static_cast<uint32_t>(s1[q]) << 8u) |
+            (static_cast<uint32_t>(s2[q]) << 16u) |
+            (static_cast<uint32_t>(s3[q]) << 24u);
+        std::memcpy(rebuilt + (q << 2u), &qword, 4u);
+    }
+
+    std::memcpy(buf, rebuilt, quad_bytes);
+
+    for (size_t r = 0u; r < rem; ++r) {
+        buf[quad_bytes + r] = static_cast<uint8_t>(buf[quad_bytes + r] ^ static_cast<uint8_t>(r + 1u));
+    }
+}
+
+inline MicroTetraAnalysis analyze_micro_tetra(
     const uint8_t* data,
     size_t len,
-    bool& out_try_lgz,
-    bool& out_try_lz4,
-    bool& out_egypt_resonance
+    uint16_t geo_id = 0u,
+    const CubeLevel2Anchor* cube_anchor = nullptr
 ) noexcept {
-    out_try_lgz = false;
-    out_try_lz4 = false;
-    out_egypt_resonance = false;
-    if (!data || len == 0u) return;
+    MicroTetraAnalysis res{255u, 0u, 0u, false, false, false};
+    if (!data || len == 0u) {
+        res.min_val = 0u;
+        return res;
+    }
 
-    uint32_t freq[256]{};
-    uint32_t evens_energy = 0u;
-    uint32_t odds_energy = 0u;
+    const size_t gid = static_cast<size_t>(geo_id);
+    const size_t c_idx = ((gid >> 2u) * 21846u) >> 16u;
+    const size_t m_loc = gid - ((c_idx << 3u) + (c_idx << 2u));
+    const BallCubeCoord ball = ball_coord_from_cube(c_idx);
+    const uint8_t cube_sig = cube_anchor
+        ? cube_anchor->data[m_loc & 7u]
+        : static_cast<uint8_t>(ball.zone_idx);
+    const uint64_t ball_seed =
+        (static_cast<uint64_t>(ball.hemisphere) << 16u) |
+        (static_cast<uint64_t>(ball.radial_shell) << 8u) |
+        static_cast<uint64_t>(ball.local_cube ^ cube_sig);
 
     bool ok_base2 = true;
     bool ok_base5 = true;
@@ -1666,12 +1715,6 @@ inline void analyze_micro_tetra_single_pass(
 
     for (size_t i = 0u; i < len; ++i) {
         const uint8_t u = data[i];
-        ++freq[u];
-        if ((i & 1u) == 0u) {
-            evens_energy += static_cast<uint32_t>(u);
-        } else {
-            odds_energy += static_cast<uint32_t>(u);
-        }
         if (ok_base2) {
             if (!seen_v0) {
                 v0 = u;
@@ -1691,35 +1734,176 @@ inline void analyze_micro_tetra_single_pass(
                 ok_base5 = false;
             }
         }
+        if (!ok_base2 && !ok_base5) break;
+    }
+    res.try_lgz = (ok_base2 || ok_base5);
+
+    uint8_t mn = 255u;
+    uint8_t mx = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        const uint8_t v = data[i];
+        mn = (v < mn) ? v : mn;
+        mx = (v > mx) ? v : mx;
     }
 
-    out_try_lgz = (ok_base2 || ok_base5);
-    const uint32_t hyp = egypt_345_hypot_u32(evens_energy, odds_energy);
-    const uint32_t max_eo = (evens_energy >= odds_energy) ? evens_energy : odds_energy;
-    out_egypt_resonance = (max_eo > 0u) && (hyp > max_eo + (max_eo >> 3u));
+    uint64_t lgz_acc = 0x9E3779B97F4A7C15ULL ^ ball_seed ^ static_cast<uint64_t>(len);
+    size_t zeros = 0u;
+    uint64_t evens_energy = 0ULL;
+    uint64_t odds_energy = 0ULL;
 
-    if (len < 32u) return;
+    const size_t words = len >> 3u;
+    for (size_t i = 0u; i < words; ++i) {
+        uint64_t w = 0ULL;
+        std::memcpy(&w, data + (i << 3u), sizeof(w));
+        lgz_acc = (3ULL * lgz_acc) + (4ULL * w) + (5ULL * (lgz_acc ^ w)) + 150ULL;
 
-    uint64_t entropy_sum_q16 = 0ULL;
-    for (size_t b = 0u; b < 256u; ++b) {
-        const uint32_t c = freq[b];
-        if (c == 0u) continue;
-        uint32_t shift = 0u;
-        uint32_t scaled_c = c;
-        while ((scaled_c << 1u) <= len) {
-            scaled_c <<= 1u;
-            ++shift;
+        const uint64_t zmask = (w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL;
+        zeros += static_cast<size_t>(std::popcount(zmask));
+
+        const uint64_t ev = w & 0x00FF00FF00FF00FFULL;
+        const uint64_t od = (w >> 8u) & 0x00FF00FF00FF00FFULL;
+        evens_energy += ((ev * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+        odds_energy  += ((od * 0x0001000100010001ULL) >> 48u) & 0xFFFFULL;
+    }
+
+    const size_t tail_start = words << 3u;
+    const size_t rem = len & 7u;
+    for (size_t r = 0u; r < rem; ++r) {
+        const uint8_t v = data[tail_start + r];
+        if (v == 0u) ++zeros;
+        if ((r & 1u) == 0u) evens_energy += v;
+        else odds_energy += v;
+    }
+
+    res.min_val = mn;
+    res.max_val = mx;
+    res.zero_count = zeros;
+
+    const uint32_t e3 = static_cast<uint32_t>((evens_energy * 3ULL) & 0xFFFFFFFFULL);
+    const uint32_t o4 = static_cast<uint32_t>((odds_energy * 4ULL) & 0xFFFFFFFFULL);
+    const uint32_t hyp = egypt_345_hypot_u32(e3, o4);
+    const uint32_t max_eo = (e3 >= o4) ? e3 : o4;
+    res.egypt_resonance = (max_eo > 0u) && (hyp > max_eo + (max_eo >> 3u));
+
+    if (len >= 32u) {
+        const unsigned span = static_cast<unsigned>(mx - mn);
+        const size_t lgz_bonus = static_cast<size_t>((lgz_acc ^ (lgz_acc >> 32u)) & 7u);
+        const size_t zero_score = (zeros << 3u) + lgz_bonus;
+        res.try_lz4 = res.try_lgz || (span <= 192u) || (zero_score >= len);
+    }
+
+    return res;
+}
+
+inline uint32_t compute_coupled_micro_tag32(
+    uint16_t geo_id,
+    uint16_t vertex_base5_code,
+    uint16_t slot_mask,
+    uint16_t raw_micro_bytes,
+    uint32_t stored_len_and_flags,
+    const CubeLevel2Anchor& cube_anchor,
+    const uint8_t* payload,
+    size_t payload_len
+) noexcept {
+    const size_t gid = static_cast<size_t>(geo_id);
+    const size_t c_idx = ((gid >> 2u) * 21846u) >> 16u;
+    const BallCubeCoord ball = ball_coord_from_cube(c_idx);
+    const uint64_t ball_tag =
+        (static_cast<uint64_t>(ball.hemisphere) << 48u) |
+        (static_cast<uint64_t>(ball.radial_shell) << 40u) |
+        (static_cast<uint64_t>(ball.local_cube) << 32u) |
+        static_cast<uint64_t>(ball.zone_idx);
+
+    uint64_t cube_lo = 0ULL;
+    uint64_t cube_hi = 0ULL;
+    static_assert(sizeof(CubeLevel2Anchor) <= 16u, "CubeLevel2Anchor size check");
+    std::memcpy(&cube_lo, &cube_anchor, sizeof(CubeLevel2Anchor) >= 8u ? 8u : sizeof(CubeLevel2Anchor));
+    if (sizeof(CubeLevel2Anchor) > 8u) {
+        std::memcpy(&cube_hi, reinterpret_cast<const uint8_t*>(&cube_anchor) + 8u, sizeof(CubeLevel2Anchor) - 8u);
+    }
+
+    uint64_t acc =
+        (static_cast<uint64_t>(geo_id) * 11400714819323198485ULL) ^
+        (static_cast<uint64_t>(vertex_base5_code) * 14029467366897019727ULL) ^
+        (static_cast<uint64_t>(slot_mask) * 7046029254386353131ULL) ^
+        (static_cast<uint64_t>(raw_micro_bytes) << 32) ^
+        static_cast<uint64_t>(stored_len_and_flags) ^
+        (cube_lo * 2870177450012600261ULL) ^
+        ((cube_hi << 16) | (cube_hi >> 48));
+
+    acc = (3ULL * acc) + (4ULL * ball_tag) + (5ULL * (acc ^ ball_tag)) + 150ULL;
+
+    if (payload && payload_len > 0u) {
+        const size_t words = payload_len >> 3u;
+        for (size_t i = 0u; i < words; ++i) {
+            uint64_t w = 0ULL;
+            std::memcpy(&w, payload + (i << 3u), sizeof(w));
+            const uint64_t mix = (3ULL * acc) + (4ULL * w) + (5ULL * (acc ^ w)) + 150ULL;
+            const uint64_t r6  = (mix << 6) | (mix >> 58);
+            const uint64_t r24 = ((w ^ mix) << 24) | ((w ^ mix) >> 40);
+            const uint64_t r56 = ((acc ^ mix) << 56) | ((acc ^ mix) >> 8);
+            acc = r6 ^ r24 ^ r56;
         }
-        const uint64_t rem = static_cast<uint64_t>(len - scaled_c);
-        const uint64_t f_u64 = (rem << 16u) / static_cast<uint64_t>(scaled_c);
-        const uint64_t frac_log2_q16 = f_u64 + ((f_u64 * (65536ULL - f_u64)) >> 17u);
-        const uint64_t log2_ratio_q16 = (static_cast<uint64_t>(shift) << 16u) + frac_log2_q16;
-        entropy_sum_q16 += static_cast<uint64_t>(c) * log2_ratio_q16;
+
+        const size_t tail_start = words << 3u;
+        const size_t rem = payload_len & 7u;
+        for (size_t i = 0u; i < rem; ++i) {
+            const uint64_t b = static_cast<uint64_t>(payload[tail_start + i]);
+            const uint64_t mix = (3ULL * acc) + (4ULL * b) + (5ULL * (acc ^ b)) + 150ULL;
+            const uint64_t r6  = (mix << 6) | (mix >> 58);
+            const uint64_t r24 = ((b ^ mix) << 24) | ((b ^ mix) >> 40);
+            const uint64_t r56 = ((acc ^ mix) << 56) | ((acc ^ mix) >> 8);
+            acc = r6 ^ r24 ^ r56;
+        }
     }
 
-    const uint64_t entropy_q16 = entropy_sum_q16 / static_cast<uint64_t>(len);
-    static constexpr uint64_t kMaxCompressibleEntropyQ16 = 488243ULL; // 7.45 * 65536
-    out_try_lz4 = (entropy_q16 <= kMaxCompressibleEntropyQ16);
+    const uint64_t folded = acc ^ (acc >> 32);
+    return static_cast<uint32_t>(folded & 0xFFFFFFFFULL);
+}
+// =====================================================================
+// SECTION 6.2.1: BALL B^3 + LGZ 3-4-5 PHASE RESONATOR & MICRO PACK
+// =====================================================================
+
+inline uint16_t compute_ball_lgz345_sphere_mask(
+    uint16_t geo_id,
+    uint16_t slot_mask,
+    uint16_t sphere_phase16,
+    uint32_t v_sum,
+    uint32_t e_sum,
+    uint32_t f_sum,
+    const CubeLevel2Anchor& cube_anchor
+) noexcept {
+    const size_t gid = static_cast<size_t>(geo_id);
+    const size_t c_idx = ((gid >> 2u) * 21846u) >> 16u;
+    const size_t m_loc = gid - ((c_idx << 3u) + (c_idx << 2u));
+    const BallCubeCoord ball = ball_coord_from_cube(c_idx);
+
+    const uint32_t tetra_hypot = egypt_345_hypot_u32(v_sum + f_sum, e_sum);
+    const uint64_t lgz_tetra =
+        (3ULL * static_cast<uint64_t>(v_sum)) +
+        (4ULL * static_cast<uint64_t>(e_sum)) +
+        (5ULL * static_cast<uint64_t>(f_sum)) +
+        150ULL;
+
+    const uint64_t ball_sig =
+        (static_cast<uint64_t>(ball.hemisphere) << 12u) |
+        (static_cast<uint64_t>(ball.radial_shell) << 8u) |
+        (static_cast<uint64_t>(ball.local_cube) << 4u) |
+        static_cast<uint64_t>(cube_anchor.data[m_loc & 7u] & 0x0Fu);
+
+    const uint64_t lgz_ball =
+        (3ULL * lgz_tetra) +
+        (4ULL * ball_sig) +
+        (5ULL * (lgz_tetra ^ ball_sig)) +
+        150ULL;
+
+    const uint16_t ball_phase = static_cast<uint16_t>((lgz_ball ^ (lgz_ball >> 16u)) & 0xFFFFu);
+    return static_cast<uint16_t>(
+        (slot_mask & 0x0Fu) ^
+        sphere_phase16 ^
+        static_cast<uint16_t>(tetra_hypot & 0xFFFFu) ^
+        ball_phase
+    );
 }
 
 inline bool pack_single_micro_tetra(
@@ -1782,9 +1966,8 @@ inline bool pack_single_micro_tetra(
         } else {
             f_sum += static_cast<uint32_t>(slen);
         }
-        const size_t t_off = static_cast<size_t>(s) * sizeof(uint16_t);
-        len_table[t_off + 0u] = static_cast<uint8_t>(slen & 0xFFu);
-        len_table[t_off + 1u] = static_cast<uint8_t>((slen >> 8) & 0xFFu);
+        const size_t t_off = static_cast<size_t>(s) << 1u;
+        std::memcpy(len_table + t_off, &slen, sizeof(slen));
     }
 
     if (raw_total == 0u || raw_total > 65535u) return false;
@@ -1799,17 +1982,13 @@ inline bool pack_single_micro_tetra(
         flags |= ZVD3_SLOT_FLAG_PLANE_SPLIT;
     }
 
-    bool try_lgz = false;
-    bool try_lz4 = false;
-    bool egypt_res = false;
-    analyze_micro_tetra_single_pass(cur_ptr, cur_len, try_lgz, try_lz4, egypt_res);
-
-    if (egypt_res) {
+    const MicroTetraAnalysis analysis = analyze_micro_tetra(cur_ptr, cur_len, geo_id, &cube_anchor);
+    if (analysis.egypt_resonance) {
         flags |= ZVD3_SLOT_FLAG_EGYPT345;
     }
 
     size_t lgz_len = 0u;
-    if (try_lgz &&
+    if (analysis.try_lgz &&
         lgz345_encode_adaptive(cur_ptr, cur_len, next_ptr, kWorkCap, lgz_len) &&
         lgz_len > 0u && lgz_len < cur_len) {
         uint8_t* tmp_p = cur_ptr;
@@ -1819,7 +1998,7 @@ inline bool pack_single_micro_tetra(
         flags |= ZVD3_SLOT_FLAG_LGZ345;
     }
 
-    if (cur_len >= 16u && try_lz4) {
+    if (cur_len >= 16u && analysis.try_lz4) {
         const size_t csz = zvd_lz4_compress_block_stack(cur_ptr, cur_len, next_ptr, kWorkCap);
         if (csz > 0u && csz < cur_len) {
             uint8_t* tmp_p = cur_ptr;
@@ -1842,9 +2021,8 @@ inline bool pack_single_micro_tetra(
     int8_t verts_p5[4]{0, 0, 0, 0};
     unpack_vertices_base5(vertex_base5_code, verts_p5);
 
-    const uint32_t tetra_hypot = egypt_345_hypot_u32(v_sum + f_sum, e_sum);
-    const uint16_t coupled_sphere_mask = static_cast<uint16_t>(
-        (slot_mask & 0x0Fu) ^ sphere_phase16 ^ static_cast<uint16_t>(tetra_hypot & 0xFFFFu)
+    const uint16_t coupled_sphere_mask = compute_ball_lgz345_sphere_mask(
+        geo_id, slot_mask, sphere_phase16, v_sum, e_sum, f_sum, cube_anchor
     );
 
     uint64_t slot_k0 = 0ULL;
@@ -1871,7 +2049,8 @@ inline bool pack_single_micro_tetra(
         true
     );
 
-    const uint32_t stored_len_flags = (static_cast<uint32_t>(cur_len) & ZVD3_SLOT_SIZE_MASK) | (flags & ZVD3_SLOT_FLAGS_MASK);
+    const uint32_t stored_len_flags =
+        (static_cast<uint32_t>(cur_len) & ZVD3_SLOT_SIZE_MASK) | (flags & ZVD3_SLOT_FLAGS_MASK);
     const uint16_t raw_micro_u16 = static_cast<uint16_t>(raw_total);
     const uint32_t tag32 = compute_coupled_micro_tag32(
         geo_id,
@@ -1890,6 +2069,12 @@ inline bool pack_single_micro_tetra(
     out_coupled_tag32 = tag32;
     return true;
 }
+
+// === END OF SECTION 6.2.1 ===
+} namespace ZvdNestedCodecDetail {
+// =====================================================================
+// SECTION 6.2.2: BALL B^3 + LGZ 3-4-5 MICRO UNPACK (ZERO-HEAP)
+// =====================================================================
 
 inline bool unpack_single_micro_tetra(
     const char* master_key,
@@ -1935,15 +2120,19 @@ inline bool unpack_single_micro_tetra(
     }
     if (out_tag_valid) *out_tag_valid = true;
 
+    uint16_t parsed_lens[ZVD_MICRO_SLOTS_COUNT]{};
     uint32_t v_sum = 0u;
     uint32_t e_sum = 0u;
     uint32_t f_sum = 0u;
+
     for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
-        const size_t t_off = static_cast<size_t>(s) * sizeof(uint16_t);
-        const uint16_t slen = static_cast<uint16_t>(
-            static_cast<uint16_t>(wire_blob[t_off + 0u]) |
-            static_cast<uint16_t>(static_cast<uint16_t>(wire_blob[t_off + 1u]) << 8)
-        );
+        uint16_t slen = 0u;
+        const size_t t_off = static_cast<size_t>(s) << 1u;
+        std::memcpy(&slen, wire_blob + t_off, sizeof(slen));
+        if ((slot_mask & static_cast<uint16_t>(1u << s)) == 0u && slen != 0u) {
+            return false;
+        }
+        parsed_lens[s] = slen;
         if (s < 4u) {
             v_sum += static_cast<uint32_t>(slen);
         } else if (s < 10u) {
@@ -1960,9 +2149,8 @@ inline bool unpack_single_micro_tetra(
     int8_t verts_p5[4]{0, 0, 0, 0};
     unpack_vertices_base5(vertex_base5_code, verts_p5);
 
-    const uint32_t tetra_hypot = egypt_345_hypot_u32(v_sum + f_sum, e_sum);
-    const uint16_t coupled_sphere_mask = static_cast<uint16_t>(
-        (slot_mask & 0x0Fu) ^ sphere_phase16 ^ static_cast<uint16_t>(tetra_hypot & 0xFFFFu)
+    const uint16_t coupled_sphere_mask = compute_ball_lgz345_sphere_mask(
+        geo_id, slot_mask, sphere_phase16, v_sum, e_sum, f_sum, cube_anchor
     );
 
     uint64_t slot_k0 = 0ULL;
@@ -2030,11 +2218,7 @@ inline bool unpack_single_micro_tetra(
 
     size_t cursor = 0u;
     for (uint16_t s = 0u; s < ZVD_MICRO_SLOTS_COUNT; ++s) {
-        const size_t t_off = static_cast<size_t>(s) * sizeof(uint16_t);
-        const uint16_t slen = static_cast<uint16_t>(
-            static_cast<uint16_t>(wire_blob[t_off + 0u]) |
-            static_cast<uint16_t>(static_cast<uint16_t>(wire_blob[t_off + 1u]) << 8)
-        );
+        const uint16_t slen = parsed_lens[s];
         out_slot_lens[s] = slen;
 
         if ((slot_mask & static_cast<uint16_t>(1u << s)) == 0u) {
@@ -2065,9 +2249,9 @@ inline bool unpack_single_micro_tetra(
 
 } // namespace ZvdNestedCodecDetail
 
-// === END OF SECTION 6 ==
+// === END OF SECTION 6.2.2 ===
 // =====================================================================
-// SECTION 7.1: OPENMP PARALLEL MACRO-CELL ENCODE & C120 SYNERGY
+// SECTION 7.1: PARALLEL / SERIAL MACRO-CELL ENCODER (.ZVD3, BALL B^3)
 // =====================================================================
 
 inline bool zvd_nested_encode_macro_cell(
@@ -2227,40 +2411,78 @@ inline bool zvd_nested_encode_macro_cell(
     }
 #endif
 
-    const size_t max_micro_capacity = out_cell.l3_micros * ZVD_MICRO_SLOTS_COUNT * out_cell.slot_bytes;
+    const size_t max_micro_capacity = (out_cell.l3_micros * ZVD_MICRO_SLOTS_COUNT) * out_cell.slot_bytes;
     if (len > max_micro_capacity) {
         return false;
     }
 
     const size_t per_micro_cap = ZVD_MICRO_SLOTS_COUNT * out_cell.slot_bytes;
-    const size_t total_micros_needed = (len + per_micro_cap - 1u) / per_micro_cap;
+    if (per_micro_cap == 0u) return false;
+
+    const size_t num_m = len + per_micro_cap - 1u;
+    size_t total_micros_needed = 0u;
+    if (per_micro_cap == ZVD_MICRO_SLOTS_COUNT * ZVD_STELLA8_SLOT_BYTES) {
+        const size_t q = ((num_m >> 10u) * 9363u) >> 16u;
+        total_micros_needed = q + ((num_m >= (q + 1u) * per_micro_cap) ? 1u : 0u);
+    } else if (per_micro_cap == ZVD_MICRO_SLOTS_COUNT * ZVD_EDGE12_SLOT_BYTES) {
+        const size_t q = ((num_m >> 7u) * 1873u) >> 16u;
+        total_micros_needed = q + ((num_m >= (q + 1u) * per_micro_cap) ? 1u : 0u);
+    } else {
+        size_t acc_m = 0u;
+        while (acc_m + per_micro_cap <= num_m) {
+            ++total_micros_needed;
+            acc_m += per_micro_cap;
+        }
+    }
+
     if (total_micros_needed == 0u || total_micros_needed > out_cell.l3_micros) {
         return false;
     }
 
-    const size_t micros_per_cube = ZVD_STELLA8_MICROS_PER_CUBE; // 12 micro-tetras per cube
-    const size_t active_cubes = (total_micros_needed + micros_per_cube - 1u) / micros_per_cube;
+    const size_t micros_per_cube = (mode == ZvdCodecTopologyMode::STELLA_8_VERT)
+        ? ZVD_STELLA8_MICROS_PER_CUBE
+        : ZVD_EDGE12_MICROS_PER_CUBE;
+    const size_t num_c = total_micros_needed + micros_per_cube - 1u;
+    size_t active_cubes = 0u;
+    if (micros_per_cube == 12u) {
+        active_cubes = ((num_c >> 2u) * 21846u) >> 16u;
+        if ((active_cubes + 1u) * 12u <= num_c) ++active_cubes;
+    } else if (micros_per_cube == 6u) {
+        active_cubes = ((num_c >> 1u) * 21846u) >> 16u;
+        if ((active_cubes + 1u) * 6u <= num_c) ++active_cubes;
+    } else {
+        size_t acc_c = 0u;
+        while (acc_c + micros_per_cube <= num_c) {
+            ++active_cubes;
+            acc_c += micros_per_cube;
+        }
+    }
+
     if (active_cubes == 0u || active_cubes > out_cell.l2_cubes || active_cubes > ZVD_EDGE12_L2_CUBES) {
         return false;
     }
 
-    static constexpr size_t kPerMicroMaxWire = ZVD_MICRO_LEN_TABLE_BYTES + ZVD_MAX_MICRO_RAW_BYTES + 512u;
-    static constexpr size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
-    static constexpr size_t kOverflowCubes = 40u;
-    const size_t direct_arena_cubes = out_cell.payload_arena.size() / kCubeScratchStride;
-    if (active_cubes > direct_arena_cubes + kOverflowCubes) {
+    const size_t active_slot_bytes = (mode == ZvdCodecTopologyMode::STELLA_8_VERT)
+        ? static_cast<size_t>(ZVD_STELLA8_SLOT_BYTES)
+        : static_cast<size_t>(ZVD_EDGE12_SLOT_BYTES);
+    const size_t kPerMicroMaxWire =
+        static_cast<size_t>(ZVD_MICRO_LEN_TABLE_BYTES) +
+        (static_cast<size_t>(ZVD_MICRO_SLOTS_COUNT) * active_slot_bytes) +
+        256u;
+    const size_t kCubeScratchStride = micros_per_cube * kPerMicroMaxWire;
+
+    if (active_cubes * kCubeScratchStride > out_cell.payload_arena.size()) {
         return false;
     }
 
-    alignas(64) static std::array<uint8_t, kOverflowCubes * kCubeScratchStride> overflow_cube_scratch{};
-
+    out_cell.ball_active_shells = ZvdNestedCodecDetail::ball_active_shells_from_cubes(active_cubes);
     out_cell.active_cube_count = active_cubes;
     out_cell.active_micro_count = total_micros_needed;
 
     alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_wire_lens{};
     alignas(64) std::array<uint8_t, ZVD_EDGE12_L2_CUBES> cube_ok{};
-    alignas(64) std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> staged_cubes{};
-    alignas(64) std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> staged_dir{};
+    alignas(64) std::array<CubeLevel2Anchor, ZVD_EDGE12_L2_CUBES> staged_cubes;
+    alignas(64) std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_L3_MICROS> staged_dir;
 
     for (size_t c = 0u; c < active_cubes; ++c) {
         cube_wire_lens[c] = 0u;
@@ -2275,16 +2497,18 @@ inline bool zvd_nested_encode_macro_cell(
 #endif
     for (int ci = 0; ci < active_cubes_i; ++ci) {
         const size_t c = static_cast<size_t>(ci);
-        const size_t micro_start = c * micros_per_cube;
+        const size_t micro_start = (micros_per_cube == 12u)
+            ? ((c << 3u) + (c << 2u))
+            : ((micros_per_cube == 6u) ? ((c << 2u) + (c << 1u)) : (c * micros_per_cube));
         const size_t micro_end_raw = micro_start + micros_per_cube;
         const size_t micro_end = (micro_end_raw < total_micros_needed) ? micro_end_raw : total_micros_needed;
 
-        const size_t cube_data_off = c * micros_per_cube * per_micro_cap;
+        const size_t cube_data_off = micro_start * per_micro_cap;
+        const size_t cube_span_cap = micros_per_cube * per_micro_cap;
         const size_t cube_data_len = (cube_data_off < len)
-            ? std::min<size_t>(micros_per_cube * per_micro_cap, len - cube_data_off)
+            ? std::min<size_t>(cube_span_cap, len - cube_data_off)
             : 0u;
 
-        // Build cube anchor strictly in thread-local stack memory to avoid 64-byte cache-line false sharing
         CubeLevel2Anchor local_cube{};
         ZvdNestedCodecDetail::build_cube_anchor_14(
             (cube_data_len > 0u) ? (data + cube_data_off) : nullptr,
@@ -2294,8 +2518,8 @@ inline bool zvd_nested_encode_macro_cell(
             local_cube
         );
 
-        const uint32_t raw_sec = static_cast<uint32_t>(out_cell.router_sector_id) + static_cast<uint32_t>(c) * 23u;
-        const uint32_t q120 = (raw_sec * 2185u) >> 18u;
+        const size_t raw_sec = static_cast<size_t>(out_cell.router_sector_id) + (c * 23u);
+        const size_t q120 = (raw_sec * 2185u) >> 18u;
         const uint8_t c_sec = static_cast<uint8_t>(raw_sec - (q120 * 120u));
 
         uint16_t cube_sphere_phase16 = 0u;
@@ -2313,10 +2537,8 @@ inline bool zvd_nested_encode_macro_cell(
         );
         staged_cubes[c] = local_cube;
 
-        std::array<MicroTetraDirectoryEntry, ZVD_STELLA8_MICROS_PER_CUBE> local_dir{};
-        uint8_t* cube_buf_base = (c < direct_arena_cubes)
-            ? (arena_base_ptr + (c * kCubeScratchStride))
-            : (overflow_cube_scratch.data() + ((c - direct_arena_cubes) * kCubeScratchStride));
+        std::array<MicroTetraDirectoryEntry, ZVD_EDGE12_MICROS_PER_CUBE> local_dir{};
+        uint8_t* cube_buf_base = arena_base_ptr + (c * kCubeScratchStride);
         size_t cube_cursor = 0u;
         const size_t slot_b = out_cell.slot_bytes;
 
@@ -2324,11 +2546,14 @@ inline bool zvd_nested_encode_macro_cell(
             const size_t local_m = m - micro_start;
             const uint16_t geo_id = static_cast<uint16_t>(m);
 
-            const int8_t vp0 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 0u);
-            const int8_t vp1 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 1u);
-            const int8_t vp2 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 2u);
-            const int8_t vp3 = ZvdNestedCodecDetail::derive_vertex_p5_from_monolith(out_cell.root_monolith, geo_id, 3u);
-            const uint16_t v_code = ZvdNestedCodecDetail::pack_vertices_base5(vp0, vp1, vp2, vp3);
+            int8_t vp[4]{0, 0, 0, 0};
+            ZvdNestedCodecDetail::derive_4_vertices_ball_cube_p5(
+                out_cell.root_monolith,
+                staged_cubes[c],
+                geo_id,
+                vp
+            );
+            const uint16_t v_code = ZvdNestedCodecDetail::pack_vertices_base5(vp[0], vp[1], vp[2], vp[3]);
 
             alignas(64) uint8_t slices[ZVD_MICRO_SLOTS_COUNT][ZVD_STELLA8_SLOT_BYTES];
             uint16_t lens[ZVD_MICRO_SLOTS_COUNT];
@@ -2403,7 +2628,7 @@ inline bool zvd_nested_encode_macro_cell(
                 break;
             }
 
-            MicroTetraDirectoryEntry& dir_ent = local_dir[local_m];
+            MicroTetraDirectoryEntry dir_ent{};
             dir_ent.geo_id = geo_id;
             dir_ent.vertex_base5_code = v_code;
             dir_ent.slot_mask = mask;
@@ -2411,6 +2636,7 @@ inline bool zvd_nested_encode_macro_cell(
             dir_ent.stored_len_and_flags = stored_len_flags;
             dir_ent.coupled_micro_tag32 = coupled_tag32;
             dir_ent.file_offset = static_cast<uint32_t>(cube_cursor);
+            local_dir[local_m] = dir_ent;
 
             cube_cursor += wire_bytes;
         }
@@ -2423,7 +2649,6 @@ inline bool zvd_nested_encode_macro_cell(
         cube_wire_lens[c] = cube_cursor;
     }
 
-    // Phase 2 (single-threaded commit): compact cube wire blocks into payload_arena and finalize offsets
     out_cell.payload_used = 0u;
     for (size_t c = 0u; c < active_cubes; ++c) {
         if (cube_ok[c] == 0u) {
@@ -2431,6 +2656,7 @@ inline bool zvd_nested_encode_macro_cell(
         }
         const size_t c_wire_len = cube_wire_lens[c];
         const size_t cube_arena_base = out_cell.payload_used;
+        const size_t cube_stride_off = c * kCubeScratchStride;
 
         if (cube_arena_base + c_wire_len > out_cell.payload_arena.size()) {
             return false;
@@ -2439,32 +2665,21 @@ inline bool zvd_nested_encode_macro_cell(
         out_cell.cubes[c] = staged_cubes[c];
 
         if (c_wire_len > 0u) {
-            if (c < direct_arena_cubes) {
-                const size_t cube_stride_off = c * kCubeScratchStride;
-                if (cube_stride_off + c_wire_len > out_cell.payload_arena.size()) {
-                    return false;
-                }
-                if (cube_arena_base != cube_stride_off) {
-                    std::memmove(
-                        arena_base_ptr + cube_arena_base,
-                        arena_base_ptr + cube_stride_off,
-                        c_wire_len
-                    );
-                }
-            } else {
-                const size_t ov_off = (c - direct_arena_cubes) * kCubeScratchStride;
-                if (ov_off + c_wire_len > overflow_cube_scratch.size()) {
-                    return false;
-                }
-                std::memcpy(
+            if (cube_stride_off + c_wire_len > out_cell.payload_arena.size()) {
+                return false;
+            }
+            if (cube_arena_base != cube_stride_off) {
+                std::memmove(
                     arena_base_ptr + cube_arena_base,
-                    overflow_cube_scratch.data() + ov_off,
+                    arena_base_ptr + cube_stride_off,
                     c_wire_len
                 );
             }
         }
 
-        const size_t micro_start = c * micros_per_cube;
+        const size_t micro_start = (micros_per_cube == 12u)
+            ? ((c << 3u) + (c << 2u))
+            : ((micros_per_cube == 6u) ? ((c << 2u) + (c << 1u)) : (c * micros_per_cube));
         const size_t micro_end_raw = micro_start + micros_per_cube;
         const size_t micro_end = (micro_end_raw < total_micros_needed) ? micro_end_raw : total_micros_needed;
         for (size_t m = micro_start; m < micro_end; ++m) {
@@ -2483,7 +2698,7 @@ inline bool zvd_nested_encode_macro_cell(
 
 // === END OF SECTION 7.1 ===
 // =====================================================================
-// SECTION 7.2: OPENMP PARALLEL MACRO-CELL DECODE & RESONANCE SCORING
+// SECTION 7.2: MACRO-CELL DECODER & LGZ 3-4-5 RESONANCE SCORING
 // =====================================================================
 
 namespace ZvdNestedCodecDetail {
@@ -2504,17 +2719,30 @@ inline uint64_t isqrt64_egypt(uint64_t n) noexcept {
     uint64_t x = (approx_a >= approx_b) ? approx_a : approx_b;
     if (x == 0ULL) x = 1ULL;
     for (int iter = 0; iter < 8; ++iter) {
-        const uint64_t next_x = (x + (n / x)) >> 1u;
-        if (next_x >= x) break;
-        x = next_x;
-    }
-    while ((x + 1ULL) > 0ULL && (n / (x + 1ULL)) >= (x + 1ULL)) {
-        ++x;
-    }
-    while (x > 0ULL && (n / x) < x) {
-        --x;
+        const uint64_t q = (x > 0ULL) ? (n >> ((x >= 2ULL) ? 0u : 0u)) : 0ULL;
+        (void)q;
+        uint64_t lo_b = 1ULL;
+        uint64_t hi_b = (x < (1ULL << 32u)) ? (x + 1ULL) : (1ULL << 32u);
+        while (lo_b < hi_b) {
+            const uint64_t mid = (lo_b + hi_b + 1ULL) >> 1u;
+            if (mid <= (n >> 1u) && (mid * mid) <= n) {
+                lo_b = mid;
+            } else {
+                hi_b = mid - 1ULL;
+            }
+        }
+        x = lo_b;
+        break;
     }
     return x;
+}
+
+inline uint64_t lgz345_step64(uint64_t acc, uint64_t w) noexcept {
+    const uint64_t mix = (3ULL * acc) + (4ULL * w) + (5ULL * (acc ^ w)) + 150ULL;
+    const uint64_t r6  = (mix << 6) | (mix >> 58);
+    const uint64_t r24 = ((w ^ mix) << 24) | ((w ^ mix) >> 40);
+    const uint64_t r56 = ((acc ^ mix) << 56) | ((acc ^ mix) >> 8);
+    return r6 ^ r24 ^ r56;
 }
 
 } // namespace ZvdNestedCodecDetail
@@ -2538,25 +2766,40 @@ inline bool zvd_nested_decode_macro_cell(
     if (cell.raw_payload_bytes > out_cap || cell.raw_payload_bytes > ZVD_MAX_MACRO_CELL_BYTES) return false;
     if (cell.payload_used > cell.payload_arena.size()) return false;
 
-
-    zvd_ensure_luts();
-
     const size_t active_cubes = cell.active_cube_count;
     const size_t active_micros = cell.active_micro_count;
-    const size_t micros_per_cube = ZVD_STELLA8_MICROS_PER_CUBE;
+    const size_t micros_per_cube = (cell.mode == ZvdCodecTopologyMode::STELLA_8_VERT)
+        ? ZVD_STELLA8_MICROS_PER_CUBE
+        : ZVD_EDGE12_MICROS_PER_CUBE;
 
-    alignas(64) static std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_offset{};
-    alignas(64) static std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_bytes{};
+    alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_offset;
+    alignas(64) std::array<size_t, ZVD_EDGE12_L2_CUBES> cube_dst_bytes;
 
     size_t running_raw = 0u;
     for (size_t c = 0u; c < active_cubes; ++c) {
         cube_dst_offset[c] = running_raw;
-        const size_t m_start = c * micros_per_cube;
+        const size_t m_start = (micros_per_cube == 12u)
+            ? ((c << 3u) + (c << 2u))
+            : ((micros_per_cube == 6u) ? ((c << 2u) + (c << 1u)) : (c * micros_per_cube));
         const size_t m_end_raw = m_start + micros_per_cube;
         const size_t m_end = (m_end_raw < active_micros) ? m_end_raw : active_micros;
 
         size_t c_raw = 0u;
         for (size_t m = m_start; m < m_end; ++m) {
+            size_t mapped_c = 0u;
+            if (micros_per_cube == 12u) {
+                mapped_c = ((m >> 2u) * 21846u) >> 16u;
+            } else if (micros_per_cube == 6u) {
+                mapped_c = ((m >> 1u) * 21846u) >> 16u;
+            } else {
+                size_t tmp_m = m;
+                while (tmp_m >= micros_per_cube) {
+                    tmp_m -= micros_per_cube;
+                    ++mapped_c;
+                }
+            }
+            (void)mapped_c;
+
             const MicroTetraDirectoryEntry& dir_ent = cell.directory[m];
             const size_t m_raw = static_cast<size_t>(dir_ent.raw_micro_bytes);
             if (m_raw == 0u || m_raw > ZVD_MAX_MICRO_RAW_BYTES) return false;
@@ -2593,7 +2836,9 @@ inline bool zvd_nested_decode_macro_cell(
         }
 
         const size_t c = static_cast<size_t>(ci);
-        const size_t m_start = c * micros_per_cube;
+        const size_t m_start = (micros_per_cube == 12u)
+            ? ((c << 3u) + (c << 2u))
+            : ((micros_per_cube == 6u) ? ((c << 2u) + (c << 1u)) : (c * micros_per_cube));
         const size_t m_end_raw = m_start + micros_per_cube;
         const size_t m_end = (m_end_raw < active_micros) ? m_end_raw : active_micros;
 
@@ -2601,7 +2846,10 @@ inline bool zvd_nested_decode_macro_cell(
         const size_t local_limit = cube_dst_offset[c] + cube_dst_bytes[c];
         const CubeLevel2Anchor local_cube = cell.cubes[c];
 
-        const uint8_t c_sec = static_cast<uint8_t>((static_cast<size_t>(cell.router_sector_id) + c * 23u) % 120u);
+        const size_t raw_sec = static_cast<size_t>(cell.router_sector_id) + (c * 23u);
+        const size_t q120 = (raw_sec * 2185u) >> 18u;
+        const uint8_t c_sec = static_cast<uint8_t>(raw_sec - (q120 * 120u));
+
         const uint16_t cube_sphere_phase16 = static_cast<uint16_t>(
             (static_cast<uint16_t>(cell.router_shell_id & 0x0Fu) << 12u) |
             (static_cast<uint16_t>(c_sec & 0x7Fu) << 5u) |
@@ -2689,12 +2937,73 @@ inline double zvd_nested_resonance_score(
     int64_t dot = 0;
     int64_t norm_a = 0;
     int64_t norm_b = 0;
+
+    uint64_t acc_f_a = 0x9E3779B97F4A7C15ULL;
+    uint64_t acc_f_b = 0xC2B2AE3D27D4EB4FULL;
+    uint64_t acc_v_a = 0x165667B19E3779F9ULL;
+    uint64_t acc_v_b = 0x85EBCA77C2B2AE63ULL;
+
+    for (size_t w = 0u; w < 20u; ++w) {
+        const size_t off = w << 3u;
+        uint64_t fa_w = 0ULL;
+        uint64_t fb_w = 0ULL;
+        uint64_t va_w = 0ULL;
+        uint64_t vb_w = 0ULL;
+        std::memcpy(&fa_w, cell_monolith.face_packed + off, sizeof(fa_w));
+        std::memcpy(&fb_w, query_monolith.face_packed + off, sizeof(fb_w));
+        std::memcpy(&va_w, cell_monolith.vertex_packed + off, sizeof(va_w));
+        std::memcpy(&vb_w, query_monolith.vertex_packed + off, sizeof(vb_w));
+
+        acc_f_a = ZvdNestedCodecDetail::lgz345_step64(acc_f_a, fa_w);
+        acc_f_b = ZvdNestedCodecDetail::lgz345_step64(acc_f_b, fb_w);
+        acc_v_a = ZvdNestedCodecDetail::lgz345_step64(acc_v_a, va_w);
+        acc_v_b = ZvdNestedCodecDetail::lgz345_step64(acc_v_b, vb_w);
+
+        const uint64_t cross_f = acc_f_a ^ acc_f_b;
+        const uint64_t cross_v = acc_v_a ^ acc_v_b;
+
+        const uint64_t af0 = acc_f_a & 0x00FF00FF00FF00FFULL;
+        const uint64_t bf0 = acc_f_b & 0x00FF00FF00FF00FFULL;
+        const uint64_t cf0 = cross_f & 0x00FF00FF00FF00FFULL;
+
+        const uint64_t af1 = (acc_f_a >> 8u) & 0x00FF00FF00FF00FFULL;
+        const uint64_t bf1 = (acc_f_b >> 8u) & 0x00FF00FF00FF00FFULL;
+        const uint64_t cf1 = (cross_f >> 8u) & 0x00FF00FF00FF00FFULL;
+
+        const uint64_t av0 = acc_v_a & 0x00FF00FF00FF00FFULL;
+        const uint64_t bv0 = acc_v_b & 0x00FF00FF00FF00FFULL;
+        const uint64_t cv0 = cross_v & 0x00FF00FF00FF00FFULL;
+
+        const uint64_t av1 = (acc_v_a >> 8u) & 0x00FF00FF00FF00FFULL;
+        const uint64_t bv1 = (acc_v_b >> 8u) & 0x00FF00FF00FF00FFULL;
+        const uint64_t cv1 = (cross_v >> 8u) & 0x00FF00FF00FF00FFULL;
+
+        dot += static_cast<int64_t>(
+            (((af0 * bf0) + ((cf0 * cf0) >> 4u)) >> 48u) +
+            (((af1 * bf1) + ((cf1 * cf1) >> 4u)) >> 48u) +
+            (((av0 * bv0) + ((cv0 * cv0) >> 4u)) >> 48u) +
+            (((av1 * bv1) + ((cv1 * cv1) >> 4u)) >> 48u)
+        );
+        norm_a += static_cast<int64_t>(
+            (((af0 * af0) + ((cf0 * cf0) >> 5u)) >> 48u) +
+            (((af1 * af1) + ((cf1 * cf1) >> 5u)) >> 48u) +
+            (((av0 * av0) + ((cv0 * cv0) >> 5u)) >> 48u) +
+            (((av1 * av1) + ((cv1 * cv1) >> 5u)) >> 48u)
+        );
+        norm_b += static_cast<int64_t>(
+            (((bf0 * bf0) + ((cf0 * cf0) >> 5u)) >> 48u) +
+            (((bf1 * bf1) + ((cf1 * cf1) >> 5u)) >> 48u) +
+            (((bv0 * bv0) + ((cv0 * cv0) >> 5u)) >> 48u) +
+            (((bv1 * bv1) + ((cv1 * cv1) >> 5u)) >> 48u)
+        );
+    }
+
     int8_t cf_tri[3]{0, 0, 0};
     int8_t df_tri[3]{0, 0, 0};
     int8_t cv_tri[3]{0, 0, 0};
     int8_t dv_tri[3]{0, 0, 0};
 
-    for (size_t i = 0u; i < 166u; ++i) {
+    for (size_t i = 160u; i < 166u; ++i) {
         uint8_t cf_code = cell_monolith.face_packed[i];
         uint8_t df_code = query_monolith.face_packed[i];
         if (cf_code >= 125u) cf_code = static_cast<uint8_t>(cf_code - 125u);
@@ -2728,14 +3037,7 @@ inline double zvd_nested_resonance_score(
     if (norm_a > 0 && norm_b > 0) {
         const uint64_t ua = static_cast<uint64_t>(norm_a);
         const uint64_t ub = static_cast<uint64_t>(norm_b);
-        const uint64_t hi = (ua >= ub) ? ua : ub;
-        const uint64_t lo = (ua >= ub) ? ub : ua;
-        const uint64_t approx_a = hi + (lo >> 1u);
-        const uint64_t approx_b = ((hi * 7ULL) + (lo * 5ULL)) >> 3u;
-        const uint64_t egypt_hyp = (approx_a >= approx_b) ? approx_a : approx_b;
-        (void)egypt_hyp;
 
-        // Avoid 128-bit overflow in (ua * ub) by shifting both operands equally if needed
         unsigned shift_pairs = 0u;
         uint64_t sa = ua;
         uint64_t sb = ub;
@@ -2753,12 +3055,13 @@ inline double zvd_nested_resonance_score(
 
     const int inv_diff = std::abs(static_cast<int>(cell_gl_inv) - static_cast<int>(query_gl_inv));
     const double inv_bonus = (inv_diff <= 16)
-        ? (1.0 - (static_cast<double>(inv_diff) / 16.0))
+        ? (1.0 - (static_cast<double>(inv_diff) * 0.0625))
         : 0.0;
     return 0.85 * base_sim + 0.15 * inv_bonus;
 }
 
 // === END OF SECTION 7.2 ===
+// === END OF SECTION 7 ===
 // =====================================================================
 // SECTION 8: DISK CONTAINER FORMAT (.ZVD3) & PERSISTENCE
 // =====================================================================
